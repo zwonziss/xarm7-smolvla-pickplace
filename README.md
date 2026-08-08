@@ -25,26 +25,33 @@ Three phases, meant to be run in order:
    joint trajectory as you hand-guide it. No cameras, nothing written to a dataset yet.
 2. `replay_record.py` -- loads a taught trajectory and has the arm re-drive it on its own,
    recording both cameras plus arm state/action into a LeRobot v3.0 dataset as it goes.
-3. `deploy.py` -- runs a trained SmolVLA checkpoint on the arm, closed-loop, with
-   asynchronous inference so the ~500ms policy call overlaps with continued motion instead
-   of freezing the arm between chunks. `deploy_full_backup.py` is the older, much more
-   heavily-instrumented version (rate limiting, gripper debounce, workspace bounds,
-   per-tick logging), kept around because it's still the one with the most safety nets
-   built in.
+3. `deploy.py` -- runs a trained SmolVLA checkpoint on the arm, closed-loop. Rate limiting,
+   gripper debounce, workspace bounds, joint-limit clamping, and per-tick logging are all
+   built in, plus asynchronous inference so the ~500ms policy call overlaps with continued
+   motion instead of freezing the arm between chunks.
 
 A few supporting scripts: `check_arm_mode.py` and `probe_workspace.py` are standalone
 diagnostics (mode-switch behavior, live TCP position) that don't need the full deploy
 script running to use. `analyze_phase0.py` and `plot_phase0.py` read the per-tick logs
-`deploy_full_backup.py` writes out, for tuning rate limits and chunking strategy after the
-fact. `record_kinesthetic.py` and `record_xarm_lerobot.py` are an earlier, single-phase
+`deploy.py` writes out, for tuning rate limits and chunking strategy after the fact.
+`record_kinesthetic.py` and `record_xarm_lerobot.py` are an earlier, single-phase
 recording approach (hand-guide *and* record at the same time), replaced by the
 teach-then-replay split above, but still functional. `xarm_slow_deploy.py` is a separate,
 never-finished attempt at a slowed-down deployment bridge.
 
 **This moves a real robot arm.** Keep a hand near the e-stop, especially the first time
-you run a new trajectory or a new checkpoint. `deploy.py` in particular sends raw policy
-output straight to the arm with no workspace bounds or joint clamping. It leans entirely
-on the arm's own firmware collision detection.
+you run a new trajectory or a new checkpoint. `deploy.py`'s safety nets (workspace box,
+joint clamping, collision sensitivity) are configured for this arm's setup, not verified
+for yours -- check them before trusting them on different hardware.
+
+### Recommended checkpoint and dataset
+
+- Model: [zwonzis/smolvla-xarm7-pick-orange-ball-large](https://huggingface.co/zwonzis/smolvla-xarm7-pick-orange-ball-large)
+- Dataset: [zwonzis/xarm7-pick-orange-ball-large](https://huggingface.co/datasets/zwonzis/xarm7-pick-orange-ball-large)
+
+These are the largest/most-trained checkpoint and dataset of the ones on the Hub under
+this account (`-hq` and the unsuffixed versions are earlier, smaller runs) -- point
+`deploy.py`'s `policy` config field at the model repo above to use it.
 
 ## The recolor experiment
 
