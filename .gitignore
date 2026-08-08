@@ -1,0 +1,25 @@
+# third-party clones (each is its own git repo, not ours to vendor)
+/lerobot/
+/sam2_repo/
+
+# recorded datasets / generated media (large, binary, not source)
+/lerobot_recordings/
+/lerobot_recordings_high_quality/
+/videos/
+/frames/
+/sam2_frames/
+/debug_frames/
+/debug_check/
+/phase0_logs/
+/sheets/
+/trajectories/
+hsv_report.json
+debug_*.jpg
+
+# python
+__pycache__/
+*.pyc
+.venv/
+
+# local tooling state
+.claude/
