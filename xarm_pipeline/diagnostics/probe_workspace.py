@@ -1,15 +1,11 @@
 """
-Live TCP position probe -- READ ONLY, no motion_enable/set_mode/set_state calls
-at all (same safe pattern as record_xarm_lerobot.py's XArmSource), so it's safe
-to run while you move the arm by hand (manual/teach mode) or jog it slowly in
-xArm Studio. Prints position a few times a second and tracks the min/max seen,
-so you can move through the corners of your intended safe pick-and-place area
-and read off real numbers for WORKSPACE_BOX_MM in deploy.py -- instead of the
-placeholder box currently copied from the unused SafeXArmBridge class, which
-already tripped a false positive on a real episode.
+Live TCP position probe. Read-only -- no motion_enable/set_mode/set_state
+calls -- so it's safe to run while jogging the arm by hand or in xArm Studio.
+Prints position a few times a second and tracks the min/max seen, for
+reading off real WORKSPACE_BOX_MM bounds for deploy.py.
 
-    python probe_workspace.py
-    python probe_workspace.py --hz 5
+    python xarm_pipeline/diagnostics/probe_workspace.py
+    python xarm_pipeline/diagnostics/probe_workspace.py --hz 5
 """
 
 import argparse

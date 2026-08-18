@@ -1,48 +1,28 @@
 #!/usr/bin/env python3
 """
-teach_trajectory.py  --  PHASE 1: kinesthetic teaching (no cameras, no dataset)
+teach_trajectory.py -- kinesthetic teaching for xArm7 (no cameras, no dataset)
 
-Puts the xArm7 into gravity-compensated freedrive so you can hand-guide it, and
-logs the joint trajectory + your gripper toggle timing to a .npz file. Nothing
-is written to the LeRobot dataset here -- that happens in replay_record.py,
-once the arm re-drives this trajectory on its own with the cameras rolling.
+Puts the arm into gravity-compensated freedrive for hand-guided teaching and
+logs the joint trajectory + gripper toggle timing to a .npz file.
 
->>> BEFORE YOU RUN THIS <<<
-Set the correct TCP payload (gripper + camera mass/COM) in UFACTORY Studio
-first, using the auto-identification wizard with the FINAL mounted config.
+Before running: set the correct TCP payload (gripper + camera mass/COM) in
+UFACTORY Studio via the auto-identification wizard, with the final mounted config.
 
 Controls
 --------
-  Keyboard (focus the terminal window)
-    r   start recording a new trajectory
-    g   toggle gripper target (open<->closed) at this instant
-    t   set/rename the task string for the NEXT trajectory
-    e   end + save the current trajectory to disk
-    q   quit (disables freedrive, disconnects)
-  Mouse (works from anywhere, no need to focus the terminal -- handy since
-  both hands are usually busy hand-guiding the arm)
-    back    button (rear/"x1" side button)    same as r/e: toggles recording
-            start <-> end+save
-    forward button (front/"x2" side button)   same as g: toggles the gripper
+  Keyboard: r=start recording, e=end+save, g=toggle gripper, t=set task, q=quit
+  Mouse (optional): back button=toggle recording, forward button=toggle gripper
 
-Post-processing
----------------
-  Before saving, joint_traj is smoothed with a Savitzky-Golay filter to remove
-  hand-tremor jitter (replay_record.py re-drives it verbatim, so a noisy teach
-  becomes a jerky replay otherwise). gripper_target is a step signal and is
-  left unfiltered. Tune with --filter-window / --filter-polyorder, or disable
-  with --filter-window 0.
+joint_traj is smoothed with a Savitzky-Golay filter before saving; see
+--filter-window / --filter-polyorder (--filter-window 0 disables it).
 
 Usage
 -----
-  python teach_trajectory.py --arm-ip 192.168.1.223
-  python teach_trajectory.py --arm-ip 192.168.1.223 --out trajectories --fps 30
+  python xarm_pipeline/teach/teach_trajectory.py --arm-ip 192.168.1.223
+  python xarm_pipeline/teach/teach_trajectory.py --arm-ip 192.168.1.223 --out trajectories --fps 30
 
-Output
-------
-  trajectories/traj_000.npz, traj_001.npz, ...
-  each containing: joint_traj (N,7) float32, gripper_target (N,) float32,
-  fps (float), task (str)
+Output: trajectories/traj_NNN.npz, containing joint_traj (N,7) float32,
+gripper_target (N,) float32, fps (float), task (str)
 """
 import argparse
 import os
@@ -107,11 +87,8 @@ class KeyListener:
 
 
 class MouseListener:
-    """Non-blocking capture of the mouse side buttons (pynput), so recording
-    can be toggled and the gripper driven without touching the keyboard.
-      back    (rear "x1" button)    -> 'back'   (toggle recording, like r/e)
-      forward (front "x2" button)   -> 'forward' (toggle gripper, like g)
-    """
+    """Non-blocking mouse side-button capture (pynput): back button toggles
+    recording (like r/e), forward button toggles the gripper (like g)."""
     def __init__(self):
         from pynput import mouse
         self._pending = None

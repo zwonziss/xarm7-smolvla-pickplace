@@ -1,20 +1,15 @@
 """
-Phase 5 plotting: renders commanded-vs-actual joint trajectories and the
-commanded-stream jerk profile from a Phase 0 log, so configs (chunking
-strategy, arm mode, slew limiter, damped filter) can be compared
-quantitatively rather than by eye.
+Plots commanded-vs-actual joint trajectories and the commanded-stream jerk
+profile from a per-tick deployment log, so configs (chunking strategy, arm
+mode, slew limiter, damped filter) can be compared quantitatively. Requires
+matplotlib.
 
-Needs matplotlib. That's not in the pre-approved dependency list (numpy/
-scipy/pandas) -- flagging this explicitly rather than adding it silently.
-A "plotting script" is hard to deliver without some plotting library, and
-matplotlib is about as standard and lightweight a choice as exists for this.
-
-    python plot_phase0.py phase0_logs/episode_<ts>.parquet
-        -> saves phase0_logs/episode_<ts>.png next to the log (default;
-           works headless, e.g. over SSH to a robot control box)
-    python plot_phase0.py phase0_logs/episode_<ts>.parquet --show
+    python xarm_pipeline/analysis/plot_phase0.py phase0_logs/episode_<ts>.parquet
+        -> saves episode_<ts>.png next to the log (default; headless-safe,
+           e.g. over SSH to a robot control box)
+    python xarm_pipeline/analysis/plot_phase0.py phase0_logs/episode_<ts>.parquet --show
         -> also opens an interactive window
-    python plot_phase0.py phase0_logs/episode_<ts>.parquet --out somewhere.png
+    python xarm_pipeline/analysis/plot_phase0.py phase0_logs/episode_<ts>.parquet --out somewhere.png
 """
 
 import argparse

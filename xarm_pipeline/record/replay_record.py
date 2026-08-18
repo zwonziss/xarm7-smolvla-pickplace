@@ -1,35 +1,21 @@
 #!/usr/bin/env python3
 """
-replay_record.py  --  PHASE 2: autonomous replay + clean recording
+Loads a taught trajectory (from teach_trajectory.py) and replays it
+autonomously on the xArm7 (mode 1 streaming servo, no hands on the arm) while
+recording both cameras and arm state/action into the LeRobot v3.0 dataset.
+Appends to --root if that dataset already exists.
 
-Loads a trajectory file saved by teach_trajectory.py and has the xArm7 re-drive
-it AUTONOMOUSLY (position/servo mode, mode 1 -- no hands on the arm), while
-both cameras + arm state/action are recorded into the LeRobot v3.0 dataset.
-Appends to the dataset at --root if it already exists (same as the other
-recorders), so repeated replays of many taught trajectories build one dataset.
+"action" is the commanded target for that tick; "observation.state" is the
+measured state read back at the same tick.
 
-Because the arm is driving itself here, "action" is the actual COMMANDED
-target for that tick (from the taught trajectory), and "observation.state" is
-the ACTUAL measured state read back at that tick -- a cleaner action/state
-split than pure hand-guided recording, since here we truly know the command.
-
->>> SAFETY <<<
-The arm will move on its own. Clear the workspace of anything you don't want
-hit, and keep a hand near the E-stop the first time you replay any new
-trajectory -- a bad teach (jerky hand motion) replays as a bad, possibly fast,
-autonomous motion.
+SAFETY: the arm moves on its own. Clear the workspace and keep a hand near
+the E-stop, especially the first replay of a new trajectory.
 
 Usage
 -----
-  # Replay every trajectory in trajectories/ once each, recording all of them:
-  python replay_record.py --arm-ip 192.168.1.223 --side-name c922 --traj-dir trajectories
-
-  # Replay ONE trajectory file, 3 times (3 recorded episodes of the same demo):
-  python replay_record.py --arm-ip 192.168.1.223 --side-name c922 \
-      --traj-file trajectories/traj_000.npz --repeats 3
-
-  # Dry-run the motion with no cameras/dataset, just to sanity check playback:
-  python replay_record.py --arm-ip 192.168.1.223 --traj-dir trajectories --no-record
+  python xarm_pipeline/record/replay_record.py --arm-ip 192.168.1.223 --side-name c922 --traj-dir trajectories
+  python xarm_pipeline/record/replay_record.py --arm-ip 192.168.1.223 --side-name c922 --traj-file trajectories/traj_000.npz --repeats 3
+  python xarm_pipeline/record/replay_record.py --arm-ip 192.168.1.223 --traj-dir trajectories --no-record
 """
 import argparse
 import glob
@@ -71,7 +57,7 @@ def parse_args():
     # motion
     p.add_argument("--speed", type=float, default=4.0, help="deg/s (or rad/s if --state-units rad) cap for servo_angle_j")
     p.add_argument("--accel", type=float, default=40.0, help="deg/s^2 (or rad/s^2) for the smooth start-pose move")
-    p.add_argument("--settle", type=float, default=1.5, help="seconds to pause before recording starts, after moving to the trajectory's first pose")
+    p.add_argument("--settle", type=float, default=1.5, help="seconds to pause at the start pose before recording begins")
     p.add_argument("--gripper-speed", type=float, default=2000.0)
     # cameras
     p.add_argument("--no-wrist", action="store_true")
@@ -165,9 +151,8 @@ def main():
                 print(f"\n=== Replaying {os.path.basename(path)}  "
                       f"(rep {rep+1}/{args.repeats})  task='{task}'  {n_steps} steps @ {fps}fps ===")
 
-                # 1) smooth, planned move to the start pose -- MUST be mode 0, not mode 1.
-                #    (mode 1 has no trajectory planning; calling this while in mode 1
-                #    causes an instant unplanned jump, which is the harsh snap you saw.)
+                # 1) planned move to start pose -- must be mode 0 (mode 1 has no
+                #    trajectory planning and would jump instantly).
                 unit_label = "rad" if use_radians else "deg"
                 print(f"  moving to start pose (mode 0, planned) at speed={args.speed}{unit_label}/s, "
                       f"accel={args.accel}{unit_label}/s^2 ...")
@@ -180,7 +165,7 @@ def main():
                 arm.set_gripper_position(float(gripper_target[0]), wait=True)
                 time.sleep(args.settle)
 
-                # 2) NOW switch to streaming servo mode for the actual replay
+                # 2) switch to streaming servo mode for the actual replay
                 arm.clean_error()
                 arm.clean_warn()
                 c1 = arm.set_mode(1)

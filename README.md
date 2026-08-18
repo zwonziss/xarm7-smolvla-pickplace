@@ -1,115 +1,146 @@
 # xArm7 + SmolVLA pick-and-place
 
-Scripts for teaching, recording, and running a SmolVLA policy on a real xArm7 arm, plus a
-side experiment on recoloring the pick object for data augmentation. Built on top of
-[LeRobot](https://github.com/huggingface/lerobot).
+A real-robot pick-and-place pipeline: teach a trajectory by hand, record demonstrations,
+fine-tune a VLA policy, then run it closed-loop on a physical [UFACTORY xArm7](https://www.ufactory.cc/).
+Built on top of [LeRobot](https://github.com/huggingface/lerobot).
 
-The task itself: pick up an orange ball (or a toy, depending on the checkpoint) and put it
-in a cyan bowl. Two cameras (a wrist-mounted RealSense, a static side-view C922), the arm
-read over the xArm Python SDK.
+**Task:** pick up an orange ball (or a toy, depending on the checkpoint) and place it in a
+cyan bowl.
 
-## Layout
+```mermaid
+flowchart LR
+    A["teach/\nhand-guide + log"] --> B["record/\nautonomous replay + dataset"]
+    B --> C["lerobot-train\n(fine-tune SmolVLA / pi0.5)"]
+    C --> D["deploy/\nclosed-loop on the real arm"]
+```
 
-- `xarm_pipeline/` -- teach a trajectory by hand, replay it autonomously while recording,
-  then deploy a trained policy on the arm.
-- `recolor_experiment/` -- recolors the ball in recorded episodes (HSV hue-shift, and
-  separately SAM2 video segmentation) to test whether the policy generalizes to a
-  different-colored object without retraining. Findings are in
-  `recolor_experiment/findings.md`.
+## Hardware
 
-## The hardware pipeline
+| Part | Role | Link |
+|---|---|---|
+| UFACTORY xArm7 | 7-DoF arm | [ufactory.cc](https://www.ufactory.cc/) |
+| UFACTORY xArm Gripper G2 | end effector | [product page](https://www.ufactory.cc/product-page/ufactory-xarm-gripper) |
+| Intel RealSense D435i | wrist camera | [product page](https://www.intelrealsense.com/depth-camera-d435i/) |
+| Logitech C922 Pro | side camera | [product page](https://www.logitech.com/en-us/shop/p/c922-pro-stream-webcam) |
+| Camera stand | mounts the side camera | custom, 3D-printed — [OnShape CAD](https://cad.onshape.com/documents/08ddaa4503ade79ff56d761a/w/599179c41f8c3597267183df/e/d36d8a123203ec2ba4d51210) |
+| GPU | policy training + inference | mobile RTX 3060, 6GB VRAM |
 
-Three phases, meant to be run in order:
+**Camera positioning:** the RealSense is arm-mounted at the wrist, so its view moves with
+the end effector and stays close on the object during approach/grasp. The C922 is fixed on
+the 3D-printed stand for a static third-person view of the whole workspace (arm, ball, and
+bowl all in frame). Both streams are synchronized with arm joint state/action at 30 fps
+into a single LeRobot dataset.
 
-1. `teach_trajectory.py` -- puts the arm into gravity-compensated freedrive and logs the
-   joint trajectory as you hand-guide it. No cameras, nothing written to a dataset yet.
-2. `replay_record.py` -- loads a taught trajectory and has the arm re-drive it on its own,
-   recording both cameras plus arm state/action into a LeRobot v3.0 dataset as it goes.
-3. `deploy.py` -- runs a trained SmolVLA checkpoint on the arm, closed-loop. Rate limiting,
-   gripper debounce, workspace bounds, joint-limit clamping, and per-tick logging are all
-   built in, plus asynchronous inference so the ~500ms policy call overlaps with continued
-   motion instead of freezing the arm between chunks.
+<!-- TODO: rigged CAD model screenshot — save it to docs/images/rigged_cad.png -->
 
-A few supporting scripts: `check_arm_mode.py` and `probe_workspace.py` are standalone
-diagnostics (mode-switch behavior, live TCP position) that don't need the full deploy
-script running to use. `analyze_phase0.py` and `plot_phase0.py` read the per-tick logs
-`deploy.py` writes out, for tuning rate limits and chunking strategy after the fact.
-`record_kinesthetic.py` and `record_xarm_lerobot.py` are an earlier, single-phase
-recording approach (hand-guide *and* record at the same time), replaced by the
-teach-then-replay split above, but still functional. `xarm_slow_deploy.py` is a separate,
-never-finished attempt at a slowed-down deployment bridge.
+## Repo layout
 
-**This moves a real robot arm.** Keep a hand near the e-stop, especially the first time
-you run a new trajectory or a new checkpoint. `deploy.py`'s safety nets (workspace box,
-joint clamping, collision sensitivity) are configured for this arm's setup, not verified
-for yours -- check them before trusting them on different hardware.
+```
+xarm_pipeline/
+├── teach/            phase 1 — hand-guide the arm, log the trajectory
+│   └── teach_trajectory.py
+├── record/           phase 2 — autonomous replay + dataset recording
+│   ├── replay_record.py
+│   ├── record_xarm_lerobot.py   (camera/dataset plumbing, shared)
+│   └── record_kinesthetic.py    (legacy: hand-guide + record in one pass)
+├── deploy/           phase 3 — closed-loop policy on the real arm
+│   ├── deploy.py                (SmolVLA)
+│   ├── deploy_pi05.py           (pi0.5, sibling script)
+│   └── xarm_slow_deploy.py      (experimental, unfinished)
+├── analysis/         tuning: read back the per-tick deploy logs
+│   ├── analyze_phase0.py
+│   └── plot_phase0.py
+└── diagnostics/      standalone hardware checks
+    ├── check_arm_mode.py
+    └── probe_workspace.py
 
-### Recommended checkpoint and dataset
+recolor_experiment/   side project: does the policy survive a recolored object?
+```
 
-- Model: [zwonzis/smolvla-xarm7-pick-orange-ball-large](https://huggingface.co/zwonzis/smolvla-xarm7-pick-orange-ball-large)
-- Dataset: [zwonzis/xarm7-pick-orange-ball-large](https://huggingface.co/datasets/zwonzis/xarm7-pick-orange-ball-large)
+## The pipeline
 
-These are the largest/most-trained checkpoint and dataset of the ones on the Hub under
-this account (`-hq` and the unsuffixed versions are earlier, smaller runs) -- point
-`deploy.py`'s `policy` config field at the model repo above to use it.
+1. **Teach** — `python xarm_pipeline/teach/teach_trajectory.py` puts the arm into
+   gravity-compensated freedrive and logs the joint trajectory as you hand-guide it.
+2. **Record** — `python xarm_pipeline/record/replay_record.py` replays the taught
+   trajectory autonomously, recording both cameras and arm state/action into a LeRobot
+   v3.0 dataset.
+3. **Train** — fine-tune on the recorded dataset (see below).
+4. **Deploy** — `python xarm_pipeline/deploy/deploy.py` runs the trained checkpoint
+   closed-loop: rate limiting, gripper debounce, workspace bounds, joint-limit clamping,
+   and async inference so the ~500ms policy call overlaps with continued motion.
+
+**This moves a real robot arm.** Keep a hand near the e-stop, especially the first run of
+a new trajectory or checkpoint. `deploy.py`'s safety nets (workspace box, joint clamping,
+collision sensitivity) are tuned for this arm's setup — check them before trusting them on
+different hardware.
+
+## Training
+
+The recommended checkpoint, [zwonzis/smolvla-xarm7-pick-orange-ball-large](https://huggingface.co/zwonzis/smolvla-xarm7-pick-orange-ball-large),
+was fine-tuned from `lerobot/smolvla_base` on [zwonzis/xarm7-pick-orange-ball-v2](https://huggingface.co/datasets/zwonzis/xarm7-pick-orange-ball-v2)
+(122 episodes, 84,520 frames @ 30fps):
+
+```bash
+lerobot-train \
+  --dataset.repo_id=zwonzis/xarm7-pick-orange-ball-v2 \
+  --policy.path=lerobot/smolvla_base \
+  --policy.repo_id=zwonzis/smolvla-xarm7-pick-orange-ball-large \
+  --output_dir=outputs/train/smolvla-xarm7-pick-orange-ball-large \
+  --job_name=lerobot_training \
+  --policy.device=cuda \
+  --steps=40000 \
+  --batch_size=64 \
+  --optimizer.lr=1e-4 \
+  --seed=1000 \
+  --wandb.enable=true
+```
+
+Point `deploy.py`'s `policy` config field at this checkpoint to run it as-is.
 
 ## The recolor experiment
 
-Short version: does a policy trained on an orange ball still work if the ball is
-green, or an apple, or whatever? `recolor.py` does an HSV hue-shift on the ball region of
-each frame; `sam2_track_ball.py` / `sam2_extract_episode.py` do the same job with SAM2's
-video segmentation instead of a color threshold, which handles occlusion and lighting
-changes better. `replace_apple.py` goes further and pastes in a differently-shaped object
-rather than just recoloring pixels. `generate_sheets.py` and `make_video.py` /
-`make_video_sam2.py` are for eyeballing the results: contact sheets and side-by-side
-demo videos. `analyze_hsv.py`, `extract_frames.py`, `create_high_quality_dataset.py`, and
-`validate_sam2_ep25.py` are the supporting analysis/prep scripts referenced in
-`findings.md`, which has the actual write-up: HSV bounds tried, coverage numbers, where
-the color-threshold approach broke down and why SAM2 held up better.
+Does a policy trained on an orange ball still work if the ball is green, or an apple, or
+something else entirely? `recolor_experiment/` tests this two ways: an HSV hue-shift on
+the ball region (`recolor.py`), and SAM2 video segmentation for the same job
+(`sam2_track_ball.py` / `sam2_extract_episode.py`), which holds up better under occlusion
+and lighting changes. `replace_apple.py` goes further and swaps in a differently-shaped
+object. Full write-up, HSV bounds, and coverage numbers: `recolor_experiment/findings.md`.
 
-This half depends on Meta's [SAM 2](https://github.com/facebookresearch/segment-anything-2)
-being cloned locally (see setup below); it isn't a pip package.
+Needs Meta's [SAM 2](https://github.com/facebookresearch/segment-anything-2) cloned
+locally — see setup below.
 
 ## Setup
 
 Needs Python 3.12 and [uv](https://docs.astral.sh/uv/).
 
-```
+```bash
 uv sync
 ```
 
-This installs everything except `lerobot` and `sam2`, which are separate upstream
-projects, not something to vendor into this repo. Clone them next to this folder and
-install both editable, into the same environment `uv sync` just created:
+`lerobot` and `sam2` are separate upstream projects, not vendored here — clone and install
+both editable into the same environment:
 
-```
+```bash
 git clone https://github.com/huggingface/lerobot
 uv pip install -e ./lerobot
 
 git clone https://github.com/facebookresearch/segment-anything-2 sam2_repo
-uv pip install -e ./sam2_repo
+uv pip install -e ./sam2_repo   # skip if you're not touching recolor_experiment
 ```
 
-`sam2_repo` also needs its checkpoint weights downloaded separately; see its own repo for
-that. If you're not touching the recolor experiment, you can skip SAM2 entirely and just
-install `lerobot`.
+Live camera capture (`record_xarm_lerobot.py`) needs `pyrealsense2` for the RealSense, and
+on Windows, `pygrabber` to select the side camera by name:
 
-Camera capture (`record_xarm_lerobot.py`'s live sources) needs `pyrealsense2` for the
-RealSense wrist camera, and on Windows, `pygrabber` if you want to select the side camera
-by name instead of by index:
-
-```
+```bash
 uv sync --extra cameras
 ```
 
-Run everything from the repo root, not from inside `xarm_pipeline/` or
-`recolor_experiment/`, some scripts assume that's the working directory for where
-recordings, trajectories, and logs land.
+Run everything from the repo root — scripts write recordings/trajectories/logs relative
+to the current working directory.
 
-## A couple of things that aren't obvious from the code
+## Notes
 
-- Camera IPs and indices (`IP = "192.168.1.225"` and similar) are hardcoded per-script to
-  whatever this arm's network setup actually is. Change them at the top of each file.
-- `lerobot_recordings/`, `videos/`, `trajectories/`, `phase0_logs/`, and the other data
-  folders these scripts write to are gitignored — they're recorded data, not something
-  that belongs in version control here.
+- Camera IPs (`ip = "192.168.1.225"`) are hardcoded per-script to this arm's network setup
+  — change them at the top of the relevant file.
+- Recorded data and run logs (`lerobot_recordings/`, `videos/`, `trajectories/`,
+  `phase0_logs/`, `debug_frames/`, etc.) are gitignored — they're generated, not source.

@@ -8,13 +8,19 @@
 /videos/
 /frames/
 /sam2_frames/
-/debug_frames/
-/debug_check/
-/phase0_logs/
 /sheets/
 /trajectories/
 hsv_report.json
 debug_*.jpg
+
+# run artifacts written by the xarm_pipeline scripts (relative to wherever
+# they're launched from, so unanchored -- can land at repo root or nested
+# under xarm_pipeline/deploy/ depending on cwd)
+debug_frames/
+debug_frames_pi05/
+debug_check/
+phase0_logs/
+phase0_logs_pi05/
 
 # python
 __pycache__/

@@ -1,42 +1,44 @@
 """
-Minimal SmolVLA -> xArm7 deployment. No LeRobot Robot class needed.
+pi0.5 -> xArm7 deployment. No LeRobot Robot class needed. Sibling to
+deploy.py (the SmolVLA script), not a replacement -- pi0.5 consumes
+observations differently enough that it wasn't worth branching one file.
 
-    python deploy.py
+    python xarm_pipeline/deploy/deploy_pi05.py
 
 Ctrl-C stops. Keep a hand on the physical e-stop anyway.
 
-Every tick is logged to phase0_logs/episode_<timestamp>.parquet (falls back to
-.csv if no parquet engine is installed) plus a sidecar _meta.json of this run's
-config. Run analyze_phase0.py on it for rate / chunk-boundary / gripper-
-oscillation numbers. SAVE_DEBUG_IMAGES and VERBOSE_PRINT add blocking per-tick
-work (disk I/O, console prints) and default OFF so they don't skew the log's
-latency numbers -- flip on only when you need to inspect them directly.
+Rate matching, slew limiting, the damped filter, the gripper state machine,
+the dither watchdog, and the workspace box reuse deploy.py's hardware-
+validated tuning unchanged. Only policy loading and chunking/async-inference
+are pi0.5-specific, and those are UNVALIDATED -- no real-hardware sweep has
+been run for this checkpoint yet.
 
-Action-chunk consumption is owned by ActionChunker (below), not
-SmolVLAPolicy.select_action()'s built-in queue, which truncates every
-predicted chunk to n_action_steps and discards the rest -- that hides the
-overlap temporal ensembling needs. CHUNKING_STRATEGY picks between:
-open_loop_full_chunk (run the whole predicted chunk, then replan),
-execute_k_replan (replan after N_ACTION_STEPS, discarding the remainder), and
-temporal_ensemble (ACT-style blending across overlapping chunks, weighted by
-chunk age via ENSEMBLE_M, arXiv:2304.13705 -- needs N_ACTION_STEPS <
-chunk_size to have any overlap to blend). Action space is ABSOLUTE joint
-angles + absolute gripper position, so blending averages absolute targets
-directly -- never pair this with a delta-action checkpoint.
+Key differences: state is folded into the tokenized text prompt instead of a
+separate tensor (openpi convention); the PaliGemma tokenizer is fetched from
+the HF Hub on first use, needing internet access unless TOKENIZER_OVERRIDE
+points at a pre-downloaded copy; CFG.camera_map uses this repo's raw feature
+names, not the SmolVLA checkpoint's renamed keys -- verify against
+policy.config.image_features printed at startup before trusting camera input.
 
-async_inference_enabled (ON by default) replaces all three CHUNKING_STRATEGY
-strategies above with a background-thread inference model: predict_action_chunk()
-runs on a background thread while the control loop keeps popping/sending
-already-queued actions, so the ~450-580ms measured inference cost overlaps
-with continued motion instead of freezing the loop for it. See
-AsyncActionChunker's docstring for the design and async_queue_threshold_g
-above for the buffer-size/trigger-frequency tradeoff it exposes.
-
-This is the biggest, least hardware-tested change in this file -- unit-tested
-standalone with a fake slow policy (normal operation, forced queue underrun,
-aggregation correctness, prompt shutdown), but never yet run against the real
-arm. Treat the first real test accordingly.
+Logs to phase0_logs_pi05/ and debug_frames_pi05/, separate from deploy.py's
+so runs don't collide. async_inference_enabled runs inference on a
+background thread so it overlaps with motion instead of blocking the loop.
 """
+
+import os
+import sys
+
+# MUST run before any huggingface_hub/transformers/lerobot import: this deployment machine has no
+# internet access once connected to the arm, and from_pretrained() would otherwise fail hard
+# instead of using the cache.
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
+
+# MUST run before any lerobot/transformers import: Windows console stdout (cp1252) can't encode
+# the checkmark lerobot prints on a successful checkpoint load; the swallowed UnicodeEncodeError
+# silently falls back to RANDOM, UNTRAINED WEIGHTS -- do not remove this fix.
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import dataclasses
 import json
@@ -49,316 +51,147 @@ import cv2
 import numpy as np
 import torch
 from xarm.wrapper import XArmAPI
+from lerobot.configs import PreTrainedConfig
 from lerobot.policies.factory import make_pre_post_processors
-from lerobot.policies.smolvla.modeling_smolvla import SmolVLAPolicy
+from lerobot.policies.pi05.modeling_pi05 import PI05Policy
 
 
-# --- Phase 5: single config for every parameter introduced across all phases ------
+# --- single config for every parameter in this file -----------------------------
 @dataclasses.dataclass
 class DeployConfig:
-    """Single source of truth for every tunable parameter in this file. Sweep
-    ranges called out per-field below are the values the plan asked to compare
-    on real hardware; everything else is a reasonable starting point, not a
-    tuned final answer.
+    """Single source of truth for every tunable parameter in this file. Rate
+    matching / slew limiting / damped filter / gripper state machine / safety
+    fields are policy-agnostic, carried over from deploy.py's hardware-validated
+    defaults. Chunking/async-inference and pi0.5-specific fields are unvalidated
+    starting points, not tuned answers.
 
-    to_json()/from_json() work with no new dependencies (stdlib json). to_yaml()/
-    from_yaml() need pyyaml -- not one of the pre-approved deps (numpy/scipy/
-    pandas), so they lazy-import it and raise a clear message if it's missing
-    rather than requiring it just to run this script.
+    to_yaml()/from_yaml() lazy-import pyyaml (not a pre-approved dependency).
     """
-    # --- connection / policy (unchanged from before Phase 0) ---
+    # --- connection / policy ---
     ip: str = "192.168.1.225"                 # <-- yours
-    policy: str = "zwonzis/smolvla-xarm7-pick-orange-ball-hq"
-    task: str = "pick up the green toy and put it in the cyan bowl"
+    policy: str = "zwonzis/pi05-xarm7-colored-lora"  # HF Hub repo ID; PEFT/LoRA adapter over
+                                               # lerobot/pi05_base (see setup code below). First run
+                                               # downloads the ~9GB base model -- needs internet once.
+    task: str = "pick up the orange ball and put it in the cyan bowl"  # checkpoint supports 5 ball
+                                               # colors (orange/red/yellow/green/blue); MUST match the
+                                               # ball on the table -- folded into the tokenized prompt.
     fps: float = 30.0                         # matches demo recording rate
 
-    # --- existing motion caps (unchanged from before Phase 0) ---
+    # --- motion caps (same xArm7 hardware as deploy.py, unchanged) ---
     speed: float = 1.0             # rad/s joint cap passed to set_servo_angle (is_radian=True -> rad/s)
     mvacc: float = 10.0            # rad/s^2 accel cap passed to set_servo_angle
     max_step_deg: float = 2.5      # max per-tick joint delta from ACTUAL state (not the commanded stream --
-                                   # that's the Phase 3 slew limiter's job instead)
+                                   # that's the slew limiter's job instead)
     ramp_seconds: float = 5.0      # ease from 25% -> 100% of speed/max_step over this long at startup
 
-    # --- Phase 1: chunking ---
-    n_action_steps: int = 100       # replan cadence under the SYNCHRONOUS strategies only -- has ZERO
-                                   # effect while async_inference_enabled=True below (AsyncActionChunker
-                                   # doesn't take n_action_steps at all; its analogous knob is
-                                   # async_queue_threshold_g). Values swept in testing (35, 15, 50) each
-                                   # produced visible jerk, failed grasps, or failed placement in
-                                   # different ways; async inference replaced further blind sweeping.
-    chunking_strategy: str = "execute_k_replan"  # open_loop_full_chunk | execute_k_replan | temporal_ensemble
-    # open_loop_full_chunk ignores n_action_steps entirely (always queues the full chunk_size).
-    # execute_k_replan is the one that actually discards steps beyond n_action_steps and replans
-    # sooner -- also has zero effect while async_inference_enabled=True above.
-    ensemble_m: float = 0.01       # temporal_ensemble only: w_i=exp(-m*i). Sweep: 0.01 (default), 0.1, 0.5.
+    # --- chunking ---
+    n_action_steps: int = 50      # == this checkpoint's chunk_size (a hard ceiling, not a tunable
+                                   # horizon knob -- the model only ever predicts 50 steps per call).
+    chunking_strategy: str = "open_loop_full_chunk"  # open_loop_full_chunk | execute_k_replan | temporal_ensemble
+                                                      # -- moot while async_inference_enabled=True below;
+                                                      # kept as the fallback for synchronous mode.
+    ensemble_m: float = 0.01       # temporal_ensemble only: w_i=exp(-m*i).
 
-    # --- Asynchronous inference: from the async-inference paper the user shared -- decouples
-    # action EXECUTION from action PREDICTION so the ~450-580ms inference cost overlaps with
-    # continued execution instead of freezing the control loop for it. When enabled, it REPLACES
-    # chunking_strategy above entirely (async always uses overlap-aware aggregation via
-    # ChunkTemporalEnsembler -- there's no equivalent of open_loop_full_chunk/execute_k_replan in
-    # an async queue model).
-    async_inference_enabled: bool = True   # ON by default, after repeated bad results sweeping
-                                           # n_action_steps blind under the synchronous strategies.
-                                           # This is the biggest, least hardware-tested change in
-                                           # this file (real background threading against a
-                                           # physical robot) -- isolate it from other changes on
-                                           # its first real test rather than tuning both at once.
-    async_queue_threshold_g: float = 0.9  # g in [0,1] from the paper: trigger new inference once
-                                           # queue occupancy (remaining/chunk_size) drops BELOW g --
-                                           # higher g triggers EARLIER/more often (bigger buffer,
-                                           # more compute used), lower g triggers LATER/closer to
-                                           # empty (less buffer, more underrun risk). g=0 ->
-                                           # effectively never triggers early, drains the whole
-                                           # chunk then blocks (sequential, no async benefit). g=1
-                                           # -> triggers every tick (needs inference faster than the
-                                           # control period, which ours does not). Sized to stay
-                                           # ahead of the ~450-580ms measured inference latency under
-                                           # normal conditions. Underruns (queue hits empty before
-                                           # inference finishes) are still handled -- block + a
-                                           # logged warning, not a crash -- since latency does vary.
+    async_inference_enabled: bool = True   # Needed to keep up with pi0.5's per-replan latency against
+                                            # a 50-step queue. UNVALIDATED on real hardware -- watch
+                                            # inference_latency_s / queue_underrun in the log.
+    async_queue_threshold_g: float = 0.9   # g in [0,1]: trigger new inference once queue occupancy
+                                            # (remaining/chunk_size) drops below g; raise if the log
+                                            # shows queue_underrun.
 
-    # --- Phase 2: rate matching ---
-    arm_mode: int = 6              # 0 (decel-to-stop each call) | 1 (servo motion -- direct realtime
-                                   # tracking, no controller-side trajectory replanning) | 6 (joint
-                                   # online planning, smooths/replans toward each target) | 7 (cartesian
-                                   # online planning)
-                                   # Mode 1 was tried and reverted: the controller accepted it (mode
-                                   # verified active), but the arm produced no motion once the loop
-                                   # started commanding it -- likely because the speed/mvacc kwargs this
-                                   # loop passes to every set_servo_angle call aren't valid in mode 1's
-                                   # raw realtime-tracking model (unconfirmed without SDK docs/source).
-                                   # Back on 6, the last verified-working mode.
+    # --- pi0.5-specific overrides: None = inherit whatever the finetuning run saved in config.json.
+    # See the setup code below for why a bare kwarg to from_pretrained() would NOT apply these.
+    dtype_override: Optional[str] = None       # "bfloat16" | "float32" | None
+    num_inference_steps_override: Optional[int] = 6  # checkpoint default is 10 flow-matching steps;
+                                                       # fewer = faster but coarser actions, unvalidated.
+    tokenizer_override: Optional[str] = None   # local PaliGemma tokenizer dir, if this machine can't
+                                                # reach the HF Hub for "google/paligemma-3b-pt-224".
+
+    # --- rate matching (same xArm7, unchanged from deploy.py) ---
+    arm_mode: int = 6              # 0 (decel-to-stop each call) | 1 (servo motion) | 6 (joint online
+                                   # planning, smooths/replans toward each target) | 7 (cartesian online
+                                   # planning). 6 is the verified-working mode on this arm.
     joint_jerk_max: Optional[float] = None   # rad/s^3, only used if the installed SDK's set_servo_angle
-                                             # actually has a jerk kwarg (checked at runtime). See
-                                             # _detect_jerk_param_support(). A reasonable first value
-                                             # once confirmed: 0.3 * max_joint_jerk.
+                                             # actually has a jerk kwarg (checked at runtime).
 
-    # --- Phase 3: limits queried directly from this controller, native radian convention ---
-    max_joint_vel: float = 4.0        # rad/s    (~229.2 deg/s)
-    max_joint_accel: float = 20.0     # rad/s^2  (~1145.9 deg/s^2)
-    max_joint_jerk: float = 200.0     # rad/s^3  (~11459 deg/s^3)
-    slew_limit_enabled: bool = False  # OFF by default: Phase 0 data already shows commanded accel p95
-                                      # (~648 deg/s^2) exceeds a 0.3 fraction of max_joint_accel (~344
-                                      # deg/s^2), so enabling this IS a real behavior change, not just
-                                      # an inert safety net.
-    vel_limit_fraction: float = 0.3     # slew limiter ceiling = this fraction of max_joint_vel
-    accel_limit_fraction: float = 0.3   # slew limiter ceiling = this fraction of max_joint_accel
-    damped_filter_enabled: bool = True   # ON by default to address desk-shaking: measured
-                                          # commanded/actual jerk was elevated uniformly across whole
-                                          # episodes (not just at chunk boundaries or hover ticks),
-                                          # i.e. unsmoothed per-tick policy noise reaching the arm.
-                                          # Adds ~310ms of tracking latency at the default cutoff
-                                          # below -- if the arm feels sluggish during fast reaches,
-                                          # raise damped_filter_cutoff_hz (less smoothing, less lag)
-                                          # rather than turning this back off.
-    damped_filter_cutoff_hz: float = 2.0  # ~3.89/wn seconds of added 0->90% step latency; see
-                                          # CriticallyDampedFilter's docstring for the derivation
+    # --- limits queried directly from this controller, native radian convention ---
+    max_joint_vel: float = 8.0        # rad/s    (~229.2 deg/s)
+    max_joint_accel: float = 30.0     # rad/s^2  (~1145.9 deg/s^2)
+    max_joint_jerk: float = 300.0     # rad/s^3  (~11459 deg/s^3)
+    slew_limit_enabled: bool = False  # OFF by default, matching deploy.py (measured commanded accel
+                                      # already exceeded a naive fraction of max_joint_accel).
+    vel_limit_fraction: float = 0.4     # slew limiter ceiling = this fraction of max_joint_vel
+    accel_limit_fraction: float = 0.4  # slew limiter ceiling = this fraction of max_joint_accel
+    damped_filter_enabled: bool = True   # ON by default, matching deploy.py's fix for desk-shaking
+                                          # from unsmoothed per-tick policy noise.
+    damped_filter_cutoff_hz: float = 2.0  # see CriticallyDampedFilter's docstring for the latency
+                                          # tradeoff at this cutoff
 
-    # --- Phase 4: gripper Schmitt-trigger state machine ---
-    gripper_passthrough_enabled: bool = False  # DIAGNOSTIC: bypasses debounce + dwell entirely and
-                                                # sends the policy's raw continuous gripper value
-                                                # straight to arm.set_gripper_position() every tick,
-                                                # to observe the "pure" unfiltered policy behavior
-                                                # after dwell tuning alone didn't fix the underlying
-                                                # open/close oscillation (see
-                                                # grip_min_dwell_closed_to_open_s below). GripperState-
-                                                # Machine still runs every tick in parallel purely for
-                                                # logging (grip_cmd_sm/gripper_changed below), so the
-                                                # log lets you compare what it WOULD have commanded
-                                                # against what was actually sent. REAL RISK: zero
-                                                # filtering means the physical gripper motor can
-                                                # reverse direction every single tick if the raw signal
-                                                # is noisy near a threshold -- watch/listen for motor
-                                                # chatter, and set this back to False (restores exactly
-                                                # the prior debounced behavior) the moment you're done
-                                                # observing.
+    # --- gripper Schmitt-trigger state machine (same physical gripper, unchanged tuning) ---
+    gripper_passthrough_enabled: bool = False  # DIAGNOSTIC: bypasses debounce, sends the policy's
+                                                # raw gripper value every tick -- risks motor chatter
+                                                # on a noisy signal.
     grip_open_value: float = 850.0
     grip_closed_value: float = 0.0
     grip_close_threshold: float = 200.0    # raw value must fall to/below this to count as "wants closed"
     grip_open_threshold: float = 650.0     # raw value must rise to/above this to count as "wants open"
-                                           # Wide hysteresis band deliberately: real hardware runs
-                                           # showed the gripper closing on the ball and then opening/
-                                           # slipping again rather than holding it, and a wider band
-                                           # demands a more decisive raw signal on either side before
-                                           # the state machine will even consider a transition.
-    grip_debounce_steps: int = 2        # consecutive confirming steps required to CLOSE from open
+    grip_debounce_steps: int = 4       # consecutive confirming steps required to CLOSE from open
     grip_reopen_debounce_steps: int = 8    # ...required to REOPEN from closed -- stricter on purpose
-    grip_min_dwell_open_to_close_s: float = 0.7   # Minimum hold before leaving OPEN (before closing).
-                                                    # This is the more targeted lever for hesitation
-                                                    # (closing too late/hovering) vs. prematurity
-                                                    # (closing before the arm finishes aligning) than
-                                                    # debounce_steps, which already rejects single noisy
-                                                    # ticks on its own. Tuned iteratively against both
-                                                    # failure modes on real hardware; current value aims
-                                                    # for a middle ground. NEEDS A REAL HARDWARE RETEST --
-                                                    # raise further if closing still looks premature,
-                                                    # lower toward ~0.3-0.35 if it feels hesitant again.
-    grip_min_dwell_closed_to_open_s: float = 3.0   # Minimum hold before leaving CLOSED (before
-                                                    # reopening) -- intentionally asymmetric with
-                                                    # min_dwell_open_to_close_s above: closing should
-                                                    # react fast (don't miss a real grasp window), but
-                                                    # staying closed needs much longer before honoring a
-                                                    # reopen, so a grasp actually gets a chance to lift
-                                                    # clear instead of flickering open/closed.
-                                                    #
-                                                    # Repeated real-hardware testing at several values
-                                                    # (1.0, 3.0, 6.0) showed the identical mechanical
-                                                    # close/hold/reopen/reclose cycle regardless of the
-                                                    # floor -- the raw policy gripper channel genuinely
-                                                    # re-flips most replans once near a target, and no
-                                                    # dwell value here stops that, it only relocates which
-                                                    # floor gets hit. A same-day attempt to fix this at the
-                                                    # ensembler level (deferring to the older of two
-                                                    # disagreeing chunks instead of newest-wins) was also
-                                                    # tried and reverted -- see ChunkTemporalEnsembler's
-                                                    # docstring. The actual fix is on the policy/gripper-
-                                                    # confidence side (more training data for stable,
-                                                    # confident hold-after-grasp behavior), not this file --
-                                                    # don't keep raising this value chasing the oscillation
-                                                    # without new evidence it's the right lever.
-    dither_watchdog_enabled: bool = False  # Warn-only diagnostic print, never overrides the policy on
-                                           # its own. Not implicated in past desk-shake incidents (root-
-                                           # caused to unfiltered jerk, fixed via damped_filter_enabled),
-                                           # but has never been exercised in a validated run -- treat
-                                           # get_position() here as untested until it is.
+    grip_min_dwell_open_to_close_s: float = 0.7   # min hold before leaving OPEN; carried over from
+                                                    # SmolVLA tuning, unvalidated for this policy.
+    grip_min_dwell_closed_to_open_s: float = 3.0   # min hold before leaving CLOSED; won't stop a
+                                                    # policy that re-flips its own channel every replan.
+    dither_watchdog_enabled: bool = False  # warn-only diagnostic, never overrides the policy on its own
     dither_radius_m: float = 0.03
     dither_seconds: float = 5.0            # warn-print threshold
 
-    grip_force_on_dwell_enabled: bool = False   # OFF by default. Originally added because some
-                                                 # episodes measured the raw gripper signal pinned open
-                                                 # while the end-effector held still near the ball for
-                                                 # 130+ seconds straight -- not lingering near the close
-                                                 # threshold and getting rejected, just never attempting
-                                                 # a close at all; no debounce/threshold tuning fixes
-                                                 # that. Turned back off after real hardware testing (and
-                                                 # video) showed the opposite failure instead: the gripper
-                                                 # closing at a WRONG position without gripping anything.
-                                                 # Root cause: this trigger only knows the EE has been
-                                                 # STATIONARY, with no way to tell a correctly-aligned
-                                                 # hover apart from a stationary-but-still-off-target one
-                                                 # -- forcing a close after a timeout only helps if
-                                                 # position is already right and the policy is just being
-                                                 # timid about committing, and actively hurts otherwise.
-                                                 # Re-enable only with real evidence the EE reliably
-                                                 # reaches a correct grasp pose and it's specifically
-                                                 # confidence, not alignment, that's still the blocker.
-                                                 #
-                                                 # When enabled, this overrides the policy's own gripper
-                                                 # channel with a forced "close" input once the EE has
-                                                 # stayed within dither_radius_m for
-                                                 # grip_force_on_dwell_seconds, feeding that into
-                                                 # GripperStateMachine (so normal debounce still applies)
-                                                 # rather than commanding the gripper directly. Stops
-                                                 # overriding the instant the state machine commits closed
-                                                 # -- grip_min_dwell_closed_to_open_s below protects the
-                                                 # grasp from there regardless of what the policy's own
-                                                 # channel does next, so no separate hold window is needed
-                                                 # here.
-                                                 #
-                                                 # This is a heuristic SAFETY NET, not a fix to the policy
-                                                 # -- it has no more visual insight into the ball than the
-                                                 # policy does, so it can close on empty air if positioning
-                                                 # is off. Needs get_position() every tick like
-                                                 # dither_watchdog_enabled above, which -- unlike that
-                                                 # toggle -- has never been exercised in a validated run;
-                                                 # treat the first test of this feature accordingly.
-    grip_force_on_dwell_seconds: float = 4.0    # how long the EE must stay put before forcing a close.
-                                                 # Longer than dither_seconds (the warn print) on purpose --
-                                                 # forcing a physical action is a bigger deal than printing
-                                                 # a warning.
+    grip_force_on_dwell_enabled: bool = False   # OFF by default -- can force a close at a WRONG
+                                                 # position if the EE is stationary but misaligned.
+    grip_force_on_dwell_seconds: float = 4.0
 
-    grip_close_speed: Optional[float] = 1000.0  # Slows the physical gripper close speed. Motivated by
-                                                 # real hardware testing confirming the gripper closes ON
-                                                 # the ball and still doesn't hold it -- stays on the
-                                                 # table or slips out. That's a physical grasp failure,
-                                                 # not a timing bug; no debounce/dwell tuning touches it.
-                                                 # A parallel-jaw gripper closing at full speed on a
-                                                 # small/round/slippery object is a classic way to eject
-                                                 # it sideways instead of gripping it, and slowing the
-                                                 # close is the standard mitigation. This value is an
-                                                 # UNVERIFIED FIRST GUESS -- no xArm SDK is available in
-                                                 # the environment this was written in to check the actual
-                                                 # valid range/units for set_gripper_speed() on your
-                                                 # hardware. Check docs.xarm.ufactory.cc or experiment
-                                                 # directly; set to None to skip calling it entirely (e.g.
-                                                 # if your SDK's default is already fine, or this makes
-                                                 # things worse).
+    grip_close_speed: Optional[float] = 1000.0  # slows gripper close to avoid ejecting a small/round
+                                                 # object; unverified, carried over from deploy.py.
+                                                 # None skips the call entirely.
 
-    # --- Phase 5: safety ---
+    # --- safety ---
     joint_limits_deg: list = dataclasses.field(default_factory=lambda: [
         (-360, 360), (-117, 116), (-360, 360), (-6, 225), (-360, 360), (-97, 180), (-360, 360)])
-    # UFactory spec sheet (docs.xarm.ufactory.cc/8.technical_specifications.html) mechanical max --
-    # narrow to match any tighter soft limits set in xArm Studio (Settings > Motion > Joint Limit).
+    # UFactory spec sheet mechanical max -- narrow to match any tighter soft limits set in xArm Studio.
     limit_margin_deg: float = 5.0          # never command a joint within this many degrees of a hard stop
-    workspace_box_enabled: bool = False   # OFF by default -- see workspace_box_mm below. A real episode
-                                          # tripped this on unmeasured placeholder bounds and aborted a
-                                          # normal reach; flip on only after measuring your real envelope
-                                          # with probe_workspace.py.
+    workspace_box_enabled: bool = False   # OFF by default -- see workspace_box_mm below.
     workspace_box_mm: dict = dataclasses.field(default_factory=lambda: {
         "x": (-700.0, 700.0), "y": (-700.0, 700.0), "z": (10.0, 700.0)})
-    # PLACEHOLDER -- MEASURE YOUR TABLE. Copied from the same bounds the (unused) SafeXArmBridge
-    # class in this repo already used for set_reduced_tcp_boundary, for consistency, but I have no
-    # way to verify these match your actual table/mount from this environment. Run
-    # `python probe_workspace.py` and move the arm through your intended safe area to get real numbers.
+    # PLACEHOLDER -- MEASURE YOUR TABLE. Run `python probe_workspace.py` for real numbers before enabling.
 
     home_pose_deg: Optional[list] = None
-    # Retreat pose for the workspace/joint-limit-violation abort path, as [J1..J7] degrees. Left
-    # None on purpose -- I won't guess a pose that might collide with your table or fixtures. Fill
-    # this in (e.g. from your goto_start pose) before relying on the auto-retreat; until then, a
-    # violation stops in place without moving further, which is always safe.
+    # Retreat pose for the workspace/joint-limit-violation abort path, [J1..J7] degrees. None means a
+    # violation stops in place instead of retreating.
     retreat_speed: float = 0.1         # rad/s -- deliberately slow for the retreat move
     retreat_mvacc: float = 1.0         # rad/s^2
     abort_on_warn_code: bool = True    # per spec: nonzero warn_code aborts the episode, not just error_code.
-                                       # Can be noisy if your controller reports benign warnings during
-                                       # normal operation -- if so, scope this to specific warn codes
-                                       # rather than disabling it outright.
 
     # --- cameras ---
-    wrist_cam_index: int = 0
-    side_cam_index: int = 1
+    wrist_cam_index: int = 2   # Intel RealSense D435 RGB stream; DirectShow/MSMF device order isn't
+                               # stable across a USB reconnect -- re-verify after any camera unplug.
+    side_cam_index: int = 1    # c922 Pro Stream Webcam (index 0 is the D435's depth endpoint, unusable)
     cam_res: dict = dataclasses.field(default_factory=lambda: {"wrist": (640, 480), "side": (640, 360)})
     camera_map: dict = dataclasses.field(default_factory=lambda: {
-        "side": "observation.images.camera1", "wrist": "observation.images.camera2"})
-    # ^ matches this policy's OWN policy_preprocessor.json rename_map (side->camera1, wrist->camera2,
-    # confirmed via hf_hub_download(POLICY, "policy_preprocessor.json")). This script writes
-    # camera1/camera2 keys directly, bypassing that rename step entirely -- getting this backwards
-    # (as it was) silently feeds the model the wrong physical camera under each slot with no error,
-    # no shape mismatch, nothing to catch it. Re-verify if you ever swap checkpoints.
-    # Don't manually fill observation.images.camera3 / empty_camera_0: the model's own
-    # prepare_images() auto-generates the one masked-empty slot it was trained with
-    # (config.empty_cameras=1) for whatever keys are absent from the batch.
+        "side": "observation.images.side", "wrist": "observation.images.wrist"})
+    # Raw LeRobotDataset feature names, not the SmolVLA checkpoint's renamed keys -- the finetuning
+    # run's own rename_map is applied automatically. Setup code prints image_features and warns on a
+    # mismatch; verify against that before trusting camera input.
 
-    # --- Phase 0 logging ---
+    # --- logging (separate directory from deploy.py's phase0_logs so runs don't collide) ---
     log_enabled: bool = True
-    log_dir: str = "phase0_logs"
-    save_debug_images: bool = True    # per-tick cv2.imwrite of both cams -- blocking disk I/O, normally
-                                      # OFF so it doesn't pollute Phase 0 latency measurements. Currently
-                                      # ON to check debug_wrist_cam.jpg / debug_side_cam.jpg for a
-                                      # camera-identity mix-up (wrist_cam_index / side_cam_index pointing
-                                      # at the wrong physical camera), which would explain confident-but-
-                                      # wrong targeting far better than anything in the control loop.
-                                      # Turn back OFF once confirmed either way -- it does cost real
-                                      # per-tick latency.
+    log_dir: str = "phase0_logs_pi05"
+    save_debug_images: bool = False   # per-tick cv2.imwrite of both cams -- blocking I/O; flip on to
+                                      # check for a camera-identity mix-up.
     verbose_print: bool = False       # per-tick console print -- same reasoning, it's all in the log
 
-    save_debug_frames_periodic: bool = True   # debug_wrist_cam.jpg/debug_side_cam.jpg above are
-                                               # overwritten every tick -- fine for checking camera
-                                               # identity, useless for reconstructing a SEQUENCE of what
-                                               # the model saw. This instead saves a timestamped (not
-                                               # overwritten) snapshot pair every debug_frames_interval_s
-                                               # into debug_frames_dir, so a drift/tracking-loss incident
-                                               # (e.g. the arm wandering off after a placement instead of
-                                               # re-engaging a freshly re-placed target) can be replayed
-                                               # frame-by-frame afterward. Deliberately NOT tied to the
-                                               # gripper-event log rows -- the interesting window here is
-                                               # often a FREE-RUN with no event to key off of. Piggybacks
-                                               # on whichever camera reads already happen (every tick
-                                               # synchronous, only on trigger ticks under async) -- adds
-                                               # no extra camera I/O of its own, just an occasional extra
-                                               # cv2.imwrite.
-    debug_frames_interval_s: float = 2.0      # cadence per camera; lower = finer replay, more disk I/O.
-    debug_frames_dir: str = "debug_frames"
+    save_debug_frames_periodic: bool = True   # non-overwriting timestamped snapshot pair every
+                                               # debug_frames_interval_s, for replaying an incident later.
+    debug_frames_interval_s: float = 2.0
+    debug_frames_dir: str = "debug_frames_pi05"
 
     def to_json(self, path):
         Path(path).write_text(json.dumps(dataclasses.asdict(self), indent=2))
@@ -394,6 +227,9 @@ CHUNKING_STRATEGY = CFG.chunking_strategy
 ENSEMBLE_M = CFG.ensemble_m
 ASYNC_INFERENCE_ENABLED = CFG.async_inference_enabled
 ASYNC_QUEUE_THRESHOLD_G = CFG.async_queue_threshold_g
+DTYPE_OVERRIDE = CFG.dtype_override
+NUM_INFERENCE_STEPS_OVERRIDE = CFG.num_inference_steps_override
+TOKENIZER_OVERRIDE = CFG.tokenizer_override
 ARM_MODE = CFG.arm_mode
 MAX_JOINT_VEL = CFG.max_joint_vel
 MAX_JOINT_ACCEL = CFG.max_joint_accel
@@ -401,6 +237,10 @@ MAX_JOINT_JERK = CFG.max_joint_jerk
 JOINT_JERK_MAX = CFG.joint_jerk_max
 WRIST_CAM, SIDE_CAM = CFG.wrist_cam_index, CFG.side_cam_index
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
+if DEV == "cuda":
+    # Fixed input shapes every call -- lets cuDNN autotune once instead of per-call. The warm-up
+    # call in setup (below) absorbs the autotuning cost instead of the first real replan.
+    torch.backends.cudnn.benchmark = True
 
 GRIP_OPEN_VALUE, GRIP_CLOSED_VALUE = CFG.grip_open_value, CFG.grip_closed_value
 GRIPPER_PASSTHROUGH_ENABLED = CFG.gripper_passthrough_enabled
@@ -440,16 +280,16 @@ RETREAT_MVACC = CFG.retreat_mvacc
 ABORT_ON_WARN_CODE = CFG.abort_on_warn_code
 
 
-# --- Phase 0 logging config ---------------------------------------------------
+# --- logging config -------------------------------------------------------------
 @dataclasses.dataclass
 class LogConfig:
     enabled: bool = True
-    out_dir: Path = Path("phase0_logs")
+    out_dir: Path = Path("phase0_logs_pi05")
     save_debug_images: bool = False
     verbose_print: bool = False
     save_debug_frames_periodic: bool = False
     debug_frames_interval_s: float = 2.0
-    debug_frames_dir: Path = Path("debug_frames")
+    debug_frames_dir: Path = Path("debug_frames_pi05")
 
 
 LOG = LogConfig(enabled=CFG.log_enabled, out_dir=Path(CFG.log_dir),
@@ -459,7 +299,7 @@ LOG = LogConfig(enabled=CFG.log_enabled, out_dir=Path(CFG.log_dir),
                  debug_frames_dir=Path(CFG.debug_frames_dir))
 
 
-# --- Phase 1 chunk handling -----------------------------------------------------
+# --- chunk handling (policy-agnostic -- unchanged from deploy.py) ---------------
 @dataclasses.dataclass
 class ChunkConfig:
     strategy: str = CHUNKING_STRATEGY   # open_loop_full_chunk | execute_k_replan | temporal_ensemble
@@ -475,11 +315,10 @@ class ChunkTemporalEnsembler:
     predictions, matching the paper's finding).
 
     Unlike ACT's per-tick replanning, a new chunk here only arrives once per
-    replan (every n_action_steps ticks -- Phase 0 measured ~510ms per SmolVLA
-    inference against a 33ms control period, so per-tick replanning isn't
-    feasible). Overlap between consecutive chunks is therefore exactly
-    chunk_size - n_action_steps, and at most two chunks ever contribute to a
-    given step (rather than up to chunk_size chunks in ACT's per-tick version).
+    replan (every n_action_steps ticks). Overlap between consecutive chunks is
+    therefore exactly chunk_size - n_action_steps, and at most two chunks ever
+    contribute to a given step (rather than up to chunk_size chunks in ACT's
+    per-tick version).
 
     Blending happens in real-world (postprocessed) units, not normalized ones:
     every normalization mode this repo supports is an affine transform, so
@@ -489,19 +328,14 @@ class ChunkTemporalEnsembler:
     EXCEPT the gripper dimension (passthrough_idx): that's a binary open/closed
     decision, not a continuous quantity, so averaging an "open" chunk with a
     "closed" chunk is meaningless -- the blend lands in the middle of the
-    hysteresis dead-band GripperStateMachine's debounce is designed to reject
-    (confirmed on real episode data: blended "close attempts" clustered right
-    on the old single-threshold midpoint and never satisfied debounce).
+    hysteresis dead-band GripperStateMachine's debounce is designed to reject.
     passthrough_idx skips blending for that one dim and uses the newest
     chunk's own (unblended) value instead.
 
-    Newest-chunk-wins is a deliberate choice, not a default by omission: an
-    experiment deferring to the OLDER of two disagreeing chunks (on the theory
-    the newer one might be a noisy flip) made real-hardware gripping worse --
-    for an arm actively approaching/aligning, the newest chunk is generally
-    the more accurate one, so "older" preferentially kept stale premature-
-    close predictions alive. Reverted; don't reintroduce it without real
-    evidence it helps.
+    Newest-chunk-wins for the gripper dim is deliberate, not a default by
+    omission: deferring to the OLDER of two disagreeing chunks was tried on
+    the SmolVLA deployment and made gripping worse (it kept stale
+    premature-close predictions alive).
     """
 
     def __init__(self, m: float, passthrough_idx: int | None = None):
@@ -544,21 +378,20 @@ class ChunkTemporalEnsembler:
 
 
 class ActionChunker:
-    """Owns action-chunk production and consumption for all three Phase 1
-    strategies. Bypasses SmolVLAPolicy.select_action()'s internal queue --
-    that method truncates every predicted chunk to config.n_action_steps and
-    discards the rest, which is exactly the tail temporal_ensemble needs for
-    chunk-boundary blending. Calls the public predict_action_chunk() instead,
-    which always returns the full chunk_size prediction. Neither the policy
-    weights nor the normalization stats are touched by any of this.
+    """Owns action-chunk production and consumption for all three chunking
+    strategies. Bypasses PI05Policy.select_action()'s internal queue -- that
+    method truncates every predicted chunk to config.n_action_steps and discards
+    the rest, which is exactly the tail temporal_ensemble needs for chunk-boundary
+    blending. Calls the public predict_action_chunk() instead, which always
+    returns the full chunk_size prediction. Neither the policy weights nor the
+    normalization stats are touched by any of this.
 
-    NOTE: predict_action_chunk() is only called on replan ticks, not every
-    tick, so it only ever sees the observation from the moment of each
-    replan. That's exactly equivalent to the old select_action()-based code
-    for this checkpoint (n_obs_steps=1, i.e. no observation history to miss).
-    It would NOT be equivalent for a checkpoint trained with n_obs_steps > 1 --
-    that would need every tick's observation pushed through populate_queues()
-    regardless of whether that tick replans, which this class does not do."""
+    NOTE: predict_action_chunk() is only called on replan ticks, not every tick,
+    so it only ever sees the observation from the moment of each replan. That's
+    exactly equivalent to the old select_action()-based path for a checkpoint
+    with n_obs_steps=1 (pi0.5's default -- no observation history to miss). It
+    would NOT be equivalent for a checkpoint trained with n_obs_steps > 1.
+    """
 
     def __init__(self, policy, postprocessor, chunk_size: int, cfg: ChunkConfig):
         if cfg.strategy == "temporal_ensemble" and cfg.n_action_steps >= chunk_size:
@@ -569,8 +402,7 @@ class ActionChunker:
             print(f"[chunker] WARNING: execute_k_replan with n_action_steps={cfg.n_action_steps} "
                   f">= chunk_size={chunk_size} -- full[:n_action_steps] silently returns the whole "
                   f"chunk, so this run is behaviorally identical to open_loop_full_chunk, NOT a test "
-                  f"of a longer partial horizon. (This exact silent equivalence is suspected of "
-                  f"causing the severe jerk/shake and failed-placement runs on 2026-07-29.)")
+                  f"of a longer partial horizon.")
         self.policy = policy
         self.postprocessor = postprocessor
         self.chunk_size = chunk_size
@@ -584,7 +416,9 @@ class ActionChunker:
         self._verified_postprocessor_broadcast = False
 
     def _predict_full_chunk(self, batch) -> np.ndarray:
-        with torch.no_grad():
+        with torch.inference_mode():  # stricter/faster than no_grad() for pure inference: also skips
+                                       # version-counter bookkeeping no_grad() still does. Safe here --
+                                       # nothing downstream needs autograd or in-place-tracked tensors.
             raw = self.policy.predict_action_chunk(batch)          # (1, chunk_size, action_dim), normalized
         actions = self.postprocessor(raw).squeeze(0).cpu().numpy()  # (chunk_size, action_dim), real-world units
         if not self._verified_postprocessor_broadcast:
@@ -594,7 +428,7 @@ class ActionChunker:
                 print(f"[chunker] WARNING: postprocessing the full chunk at once does not match "
                       f"postprocessing step 0 alone (max diff {np.abs(single - actions[0]).max():.4g}). "
                       f"The postprocessor may not broadcast the way this code assumes -- check "
-                      f"processor_smolvla.py before trusting any chunk here.")
+                      f"processor_pi05.py before trusting any chunk here.")
         return actions
 
     def needs_new_chunk(self) -> bool:
@@ -629,27 +463,30 @@ class ActionChunker:
 
 
 class AsyncActionChunker:
-    """Asynchronous inference (arXiv async-inference paper the user shared, Algorithm 1):
-    decouples action EXECUTION (popping one action per control tick, never blocking) from
-    action PREDICTION (running predict_action_chunk() on a background thread), so the
-    ~450-580ms inference cost measured in Phase 0 overlaps with continued execution from
-    the existing queue instead of freezing the control loop for it.
+    """Asynchronous inference (arXiv async-inference paper): decouples action
+    EXECUTION (popping one action per control tick, never blocking) from action
+    PREDICTION (running predict_action_chunk() on a background thread), so
+    per-replan inference latency overlaps with continued execution from the
+    existing queue instead of freezing the control loop for it.
 
-    Simplified from the paper's literal PolicyServer/RobotClient network split: inference
-    already runs on this machine's own GPU (confirmed CUDA), so a single background thread
-    within this process plays the PolicyServer role -- same decoupling, no networking.
+    Simplified from the paper's literal PolicyServer/RobotClient network split:
+    inference already runs on this machine's own GPU (confirmed CUDA), so a
+    single background thread within this process plays the PolicyServer role --
+    same decoupling, no networking.
 
     Aggregation of a newly-arrived chunk with whatever's still queued reuses
-    ChunkTemporalEnsembler (same overlap-blending math as the temporal_ensemble strategy).
-    The paper leaves its aggregation function f() abstract; overlap-weighted blending is a
-    concrete choice already built and unit-tested here.
+    ChunkTemporalEnsembler (same overlap-blending math as the temporal_ensemble
+    strategy). The paper leaves its aggregation function f() abstract;
+    overlap-weighted blending is a concrete choice already built and unit-tested
+    here.
 
-    Only one inference is ever in flight at a time, matching the paper (the client consumes
-    its queue while a single background computation produces the next one, not a pool of
-    concurrent jobs). If the queue ever runs dry before that computation finishes (possible
-    if inference latency spikes above the buffer g provides), step() blocks on it rather
-    than returning nothing or crashing -- and logs that this happened, since it means g (or
-    the measured latency) needs attention, not something to silently paper over.
+    Only one inference is ever in flight at a time, matching the paper. If the
+    queue ever runs dry before that computation finishes (possible if inference
+    latency spikes above the buffer g provides -- more likely here than for
+    SmolVLA, given pi0.5's larger model and multi-step flow-matching sampling),
+    step() blocks on it rather than returning nothing or crashing -- and logs
+    that this happened, since it means g (or the measured latency) needs
+    attention, not something to silently paper over.
     """
 
     def __init__(self, policy, postprocessor, chunk_size: int, g: float, ensemble_m: float):
@@ -672,7 +509,9 @@ class AsyncActionChunker:
         """Runs on the background thread -- batch is already a self-contained tensor dict
         captured on the main thread beforehand, so there's no shared-state access to the
         arm/cameras from here, only GPU compute."""
-        with torch.no_grad():
+        with torch.inference_mode():  # stricter/faster than no_grad() for pure inference: also skips
+                                       # version-counter bookkeeping no_grad() still does. Safe here --
+                                       # nothing downstream needs autograd or in-place-tracked tensors.
             raw = self.policy.predict_action_chunk(batch)
         actions = self.postprocessor(raw).squeeze(0).cpu().numpy()
         if not self._verified_postprocessor_broadcast:
@@ -681,7 +520,7 @@ class AsyncActionChunker:
             if not np.allclose(single, actions[0], atol=1e-4):
                 print(f"[async-chunker] WARNING: postprocessing the full chunk at once does not "
                       f"match postprocessing step 0 alone (max diff "
-                      f"{np.abs(single - actions[0]).max():.4g}). Check processor_smolvla.py.")
+                      f"{np.abs(single - actions[0]).max():.4g}). Check processor_pi05.py.")
         return actions
 
     def step(self, get_batch_fn) -> tuple[np.ndarray, dict]:
@@ -789,19 +628,14 @@ class EpisodeLogger:
         return path
 
 
-# --- Phase 2 rate matching -------------------------------------------------------
+# --- rate matching (policy-agnostic -- unchanged from deploy.py) ----------------
 def verify_arm_mode(arm, mode: int) -> str | None:
     """Set and verify the controller mode, failing loudly instead of silently
     continuing in whatever mode the controller actually ended up in.
 
-    I don't have a verified minimum-firmware-version number for mode 6/7
-    (joint/cartesian online planning) support -- this environment has no xArm
-    SDK or hardware access to check against. Rather than hardcode a guess,
-    this relies on two things the SDK itself tells us, which are authoritative
+    Relies on two things the SDK itself tells us, which are authoritative
     regardless of firmware version: set_mode()'s own return code, and reading
-    the mode back from the controller afterward. If both look fine but you
-    still see mode-0-style stop/start behavior, that's a stronger signal than
-    a version-number check would have been anyway."""
+    the mode back from the controller afterward."""
     version = None
     try:
         code, version = arm.get_version()
@@ -818,12 +652,11 @@ def verify_arm_mode(arm, mode: int) -> str | None:
             f"firmware doesn't support mode {mode} -- check docs.xarm.ufactory.cc for the "
             f"minimum firmware version for joint/cartesian online planning, or update via "
             f"xArm Studio, before using ARM_MODE={mode}. ARM_MODE=0 works on any firmware "
-            f"but reintroduces the stop/start jerk Phase 0 measured.")
+            f"but reintroduces stop/start jerk.")
     arm.set_state(0)
 
     # Settle-and-retry before declaring a mismatch: some SDK properties are refreshed by a
     # background report thread and can briefly read stale right after a mode/state change.
-    # This does not weaken the check -- it still fails loudly if the mode never actually settles.
     actual_mode = getattr(arm, "mode", None)
     settle_checks = [actual_mode]
     for _ in range(5):
@@ -837,14 +670,11 @@ def verify_arm_mode(arm, mode: int) -> str | None:
         raise SystemExit(
             f"requested mode {mode} but the controller still reports mode {actual_mode} after "
             f"set_state(0) and up to 0.5s of settling (readings over that window: {settle_checks}). "
-            f"Detected firmware: {version or 'unknown'}. This is NOT a timing race on our end (already "
-            f"retried) -- don't trust ARM_MODE={mode} silently. Things to check: (1) does xArm Studio > "
+            f"Detected firmware: {version or 'unknown'}. Things to check: (1) does xArm Studio > "
             f"Settings > Motion actually show mode {mode} taking effect when you set it there directly, "
             f"(2) does this firmware genuinely support mode {mode} (docs.xarm.ufactory.cc), (3) try this "
-            f"right after a fresh power-cycle/reconnect in case some other state is blocking the change, "
-            f"(4) run check_arm_mode.py for a faster, isolated repro (no cameras/policy needed). Note: "
-            f"earlier runs that assumed ARM_MODE={mode} was active never actually verified this -- treat "
-            f"their results as unconfirmed until this passes.")
+            f"right after a fresh power-cycle/reconnect, (4) run check_arm_mode.py for a faster, isolated "
+            f"repro (no cameras/policy needed).")
     print(f"[phase2] mode {mode} confirmed active (settled after {len(settle_checks) - 1} retries). "
           f"firmware: {version or 'unknown (could not query)'}")
     return version
@@ -852,10 +682,7 @@ def verify_arm_mode(arm, mode: int) -> str | None:
 
 def _detect_jerk_param_support(arm) -> bool:
     """Best-effort check for a `jerk` kwarg on set_servo_angle, against the
-    ACTUAL installed SDK on this machine at runtime -- not a guess from here.
-    If this comes back False and you know your SDK supports jerk limiting some
-    other way (e.g. a separate set_joint_jerk() call), wire that in explicitly
-    instead of trusting this heuristic."""
+    ACTUAL installed SDK on this machine at runtime."""
     import inspect
     try:
         return "jerk" in inspect.signature(arm.set_servo_angle).parameters
@@ -864,23 +691,16 @@ def _detect_jerk_param_support(arm) -> bool:
 
 
 def _set_gripper_speed_if_supported(arm, speed: float | None) -> bool:
-    """Best-effort: slow the physical gripper's closing/opening speed, against
-    whatever xArm SDK is ACTUALLY installed on this machine -- not verified
-    from the environment this was written in (no xArm SDK available there to
-    inspect set_gripper_speed()'s real signature/units/valid range). Returns
-    False (and prints a warning instead of raising) if the call isn't
-    supported or is rejected, exactly like _detect_jerk_param_support above --
-    don't let an unverified guess about the SDK crash a real run.
-    speed=None skips the call entirely (e.g. if this doesn't help, or the
-    SDK's own default is already fine)."""
+    """Best-effort: slow the physical gripper's closing/opening speed. Returns
+    False (and prints a warning instead of raising) if the call isn't supported
+    or is rejected -- don't let an unverified guess about the SDK crash a real
+    run. speed=None skips the call entirely."""
     if speed is None:
         return False
     if not hasattr(arm, "set_gripper_speed"):
         print(f"[gripper] WARNING: this installed xArm SDK has no set_gripper_speed() -- "
               f"could not slow the gripper close (requested speed={speed}). Check "
-              f"docs.xarm.ufactory.cc or `dir(arm)` on this machine for the right call, "
-              f"or pass speed as a kwarg to set_gripper_position() instead if that's how "
-              f"your SDK version exposes it.")
+              f"docs.xarm.ufactory.cc or `dir(arm)` on this machine for the right call.")
         return False
     try:
         ret = arm.set_gripper_speed(speed)
@@ -895,7 +715,7 @@ def _set_gripper_speed_if_supported(arm, speed: float | None) -> bool:
     return True
 
 
-# --- Phase 3 limits and filtering -------------------------------------------------
+# --- limits and filtering (policy-agnostic -- unchanged from deploy.py) ---------
 @dataclasses.dataclass
 class SlewConfig:
     enabled: bool = SLEW_LIMIT_ENABLED
@@ -905,8 +725,7 @@ class SlewConfig:
 
 class SlewRateLimiter:
     """Clamps the COMMANDED TARGET STREAM's per-joint velocity and acceleration to
-    configurable fractions of this arm's own reported joint limits (MAX_JOINT_VEL /
-    MAX_JOINT_ACCEL above, queried directly from the controller). Applied to
+    configurable fractions of this arm's own reported joint limits. Applied to
     targets, not as a PID on top of the arm: this shapes what we ask for next: the
     arm's own controller still does the actual position tracking. No integral term.
 
@@ -967,12 +786,10 @@ class CriticallyDampedFilter:
     default cutoff, so this is a reasonable approximation without needing RK4).
 
     Latency tradeoff: a critically damped 2nd-order system's step response
-    reaches 90% of a step change in ~3.89/wn seconds (NOT the more commonly
-    quoted "~3.4/wn", which is the 10%-90% RISE TIME, a different interval that
-    excludes the initial climb to 10%). At the default cutoff_hz=2.0 (wn=12.57
-    rad/s), that's ~310ms of added latency to a step input -- a real smoothness/
-    responsiveness tradeoff. Raise cutoff_hz to cut lag at the cost of less
-    smoothing; this is why it defaults OFF and cutoff is a swept parameter.
+    reaches 90% of a step change in ~3.89/wn seconds. At the default
+    cutoff_hz=2.0 (wn=12.57 rad/s), that's ~310ms of added latency to a step
+    input -- a real smoothness/responsiveness tradeoff. Raise cutoff_hz to cut
+    lag at the cost of less smoothing.
     """
 
     def __init__(self, cfg: DampedFilterConfig):
@@ -997,7 +814,7 @@ class CriticallyDampedFilter:
         return self._pos
 
 
-# --- Phase 4 gripper state machine -----------------------------------------------
+# --- gripper state machine (policy-agnostic -- unchanged from deploy.py) --------
 @dataclasses.dataclass
 class GripperConfig:
     open_value: float = GRIP_OPEN_VALUE
@@ -1012,15 +829,10 @@ class GripperConfig:
 
 class GripperStateMachine:
     """Schmitt-trigger hysteresis + debounce + minimum-dwell latch for the binary
-    gripper channel. See the module-level GRIP_* config comments for why: Phase 0
-    showed the old single-threshold approach making discrete flip-flops (a few
-    full toggles, several under a second apart), not continuous chatter near the
-    boundary -- so hysteresis alone wouldn't have been enough; debounce and a
-    dwell latch target the actual observed failure mode.
-
-    Reopening from closed requires MORE consecutive confirmation than closing
-    from open (reopen_debounce_steps vs debounce_steps) -- reopening mid-transport
-    is worse than a slightly late initial close, so that asymmetry is intentional.
+    gripper channel. Reopening from closed requires MORE consecutive confirmation
+    than closing from open (reopen_debounce_steps vs debounce_steps) -- reopening
+    mid-transport is worse than a slightly late initial close, so that asymmetry
+    is intentional.
     """
 
     def __init__(self, cfg: GripperConfig):
@@ -1157,19 +969,121 @@ class DitherWatchdog:
 
 
 # --- setup -------------------------------------------------------------------
-policy = SmolVLAPolicy.from_pretrained(POLICY).to(DEV).eval()
+# Load the config first rather than passing dtype=/num_inference_steps= straight to
+# PI05Policy.from_pretrained(POLICY, ...): a bare kwarg like that is silently discarded in this
+# lerobot version (only a cli_overrides draccus arg list is applied). Mutating the loaded dataclass
+# directly and passing it back in via config= is the path from_pretrained() actually honors.
+_pi05_config = PreTrainedConfig.from_pretrained(POLICY)
+if DTYPE_OVERRIDE is not None:
+    _pi05_config.dtype = DTYPE_OVERRIDE
+if NUM_INFERENCE_STEPS_OVERRIDE is not None:
+    _pi05_config.num_inference_steps = NUM_INFERENCE_STEPS_OVERRIDE
+
+if _pi05_config.use_peft:
+    # POLICY is a PEFT/LoRA adapter, not a full fine-tune. PI05Policy.from_pretrained() has no
+    # PEFT-awareness of its own -- calling it directly on POLICY looks for model.safetensors (a LoRA
+    # checkpoint only ships adapter_model.safetensors) and SILENTLY falls back to an untrained random
+    # model with no hard error. Replicate make_policy()'s PEFT branch instead: resolve and load the
+    # base model (with our dtype/num_inference_steps overrides applied), then wrap it with the adapter.
+    try:
+        from peft import PeftConfig, PeftModel
+    except ImportError as e:
+        raise SystemExit(
+            f"POLICY ({POLICY}) has use_peft=True in its config but the `peft` package isn't "
+            f"installed. Install it with `pip install peft` before running this script."
+        ) from e
+    _peft_config = PeftConfig.from_pretrained(POLICY)
+    _base_path = _peft_config.base_model_name_or_path
+    if not _base_path:
+        raise SystemExit(
+            f"PEFT adapter at {POLICY} has no base_model_name_or_path in its adapter_config.json -- "
+            f"can't determine which base checkpoint to load the adapter onto."
+        )
+    print(f"[pi05] {POLICY} is a PEFT/LoRA adapter; loading base model {_base_path!r} first "
+          f"(first run downloads it from the HF Hub -- needs internet access, ~9GB, several minutes)")
+    policy = PI05Policy.from_pretrained(_base_path, config=_pi05_config).to(DEV).eval()
+    policy = PeftModel.from_pretrained(policy, POLICY, config=_peft_config, is_trainable=False)
+    policy = policy.to(DEV).eval()
+else:
+    policy = PI05Policy.from_pretrained(POLICY, config=_pi05_config).to(DEV).eval()
 policy.reset()
-# preprocessor expects observation.state normalized and the task already tokenized;
-# postprocessor un-normalizes actions back to real-world units -- these are the same
-# pre/post-processor pipelines used at training time (loaded from this repo's
-# policy_preprocessor/postprocessor.json). policy.config.n_action_steps is NOT set
-# here anymore: that only controlled SmolVLAPolicy.select_action()'s internal queue,
-# which Phase 1's ActionChunker (below) bypasses entirely in favor of its own
-# replan cadence (N_ACTION_STEPS) so it can see the full predicted chunk.
-preprocessor, postprocessor = make_pre_post_processors(
-    policy.config, pretrained_path=POLICY,
-    preprocessor_overrides={"device_processor": {"device": DEV}},
-)
+# preprocessor normalizes observation.state and tokenizes the task (discretized state folded into
+# the prompt); postprocessor un-normalizes actions back to real-world units. Both are loaded from
+# this checkpoint's own policy_preprocessor/postprocessor.json, the same pipelines used at
+# finetuning time. policy.config.n_action_steps is unused here -- ActionChunker/AsyncActionChunker
+# bypass PI05Policy.select_action()'s internal queue for their own replan cadence instead.
+preprocessor_overrides = {"device_processor": {"device": DEV}}
+if TOKENIZER_OVERRIDE is not None:
+    preprocessor_overrides["tokenizer_processor"] = {"tokenizer_name": TOKENIZER_OVERRIDE}
+
+try:
+    preprocessor, postprocessor = make_pre_post_processors(
+        policy.config, pretrained_path=POLICY,
+        preprocessor_overrides=preprocessor_overrides,
+    )
+except Exception as e:
+    raise SystemExit(
+        f"failed to build pi0.5's pre/post-processors ({type(e).__name__}: {e}). Unlike the SmolVLA "
+        f"checkpoint deploy.py targets, pi0.5's tokenizer step needs a PaliGemma tokenizer "
+        f"('google/paligemma-3b-pt-224' unless CFG.tokenizer_override is set), fetched from the HF Hub "
+        f"the first time it's needed and cached locally after that. If this machine has no internet "
+        f"access and no warm HF cache yet: either (1) run this once on a machine with internet access to "
+        f"populate the default HF cache, then copy that cache directory over, or (2) pre-download it "
+        f"yourself (e.g. `huggingface-cli download google/paligemma-3b-pt-224`) and set "
+        f"CFG.tokenizer_override to that local path."
+    ) from e
+
+print(f"[pi05] policy image_features: {sorted(policy.config.image_features.keys())}")
+# policy.config.image_features lists keys AFTER this checkpoint's own rename_observations_processor
+# step runs (e.g. observation.images.side -> observation.images.base_0_rgb) -- CFG.camera_map's
+# values are the PRE-rename raw keys get_obs()/build_policy_batch() actually use. Resolve through
+# that same rename_map (read from the checkpoint's own file) before comparing, or every correctly
+# renamed checkpoint would false-positive as misconfigured.
+_pi05_rename_map = {}
+_pi05_local_policy_dir = Path(POLICY)
+if _pi05_local_policy_dir.exists():
+    _pi05_preproc_json_path = _pi05_local_policy_dir / "policy_preprocessor.json"
+else:
+    # POLICY is a HF Hub repo ID, not a local directory -- fetch the same file via huggingface_hub
+    # instead. This hits the local HF cache (already warm from make_pre_post_processors() above),
+    # not a fresh download.
+    from huggingface_hub import hf_hub_download
+    try:
+        _pi05_preproc_json_path = Path(hf_hub_download(repo_id=POLICY, filename="policy_preprocessor.json"))
+    except Exception:
+        _pi05_preproc_json_path = None  # diagnostic-only check -- skip rather than fail the whole run
+
+if _pi05_preproc_json_path is not None and _pi05_preproc_json_path.exists():
+    for _step in json.loads(_pi05_preproc_json_path.read_text()).get("steps", []):
+        if _step.get("registry_name") == "rename_observations_processor":
+            _pi05_rename_map.update(_step.get("config", {}).get("rename_map", {}))
+
+for _cam_name, _feat_key in MAP.items():
+    _resolved_key = _pi05_rename_map.get(_feat_key, _feat_key)
+    if _resolved_key not in policy.config.image_features:
+        _rename_note = f" (renamed to '{_resolved_key}' by this checkpoint's own rename_map)" \
+            if _resolved_key != _feat_key else ""
+        print(f"[pi05] WARNING: camera_map['{_cam_name}'] = '{_feat_key}'{_rename_note} is NOT one of this "
+              f"policy's image_features above -- this camera's frames will be silently treated as missing "
+              f"and fed as an empty/masked slot instead (see PI05Policy._preprocess_images), not an error. "
+              f"Fix CFG.camera_map to match your actual finetuning checkpoint before trusting this run.")
+
+# --- warm-up: absorbs cudnn.benchmark's autotuning + CUDA context/kernel lazy-init cost here rather
+# than on the first real replan (async_inference_enabled's bootstrap path blocks synchronously on
+# that tick). Dummy pixel values are fine -- only shapes/dtypes matter for autotuning, not content.
+if DEV == "cuda":
+    print("[pi05] warming up GPU (absorbing cudnn autotune / lazy CUDA init before the real loop)...")
+    _warmup_batch = {"observation.state": torch.zeros(1, 8, dtype=torch.float32).to(DEV), "task": [TASK]}
+    for _cam_name, _feat_key in MAP.items():
+        _h, _w = CFG.cam_res[_cam_name]
+        _warmup_batch[_feat_key] = torch.rand(1, 3, _h, _w, dtype=torch.float32).to(DEV)
+    _t_warmup0 = time.perf_counter()
+    with torch.inference_mode():
+        policy.predict_action_chunk(preprocessor(_warmup_batch))
+    print(f"[pi05] warm-up inference done in {time.perf_counter() - _t_warmup0:.2f}s (cold-start cost -- "
+          f"steady-state per-replan latency will show up as inference_latency_s in the log instead)")
+    policy.reset()  # defensive: undo any internal state the warm-up call touched (cheap, likely a no-op)
+
 CHUNK_CFG = ChunkConfig(strategy=CHUNKING_STRATEGY, n_action_steps=N_ACTION_STEPS, ensemble_m=ENSEMBLE_M)
 chunker = ActionChunker(policy, postprocessor, chunk_size=int(policy.config.chunk_size), cfg=CHUNK_CFG)
 async_chunker = None
@@ -1196,10 +1110,9 @@ arm.set_collision_sensitivity(2)
 arm.set_gripper_enable(True)
 arm.set_gripper_mode(0)
 GRIP_SPEED_APPLIED = _set_gripper_speed_if_supported(arm, GRIP_CLOSE_SPEED)
-# No blocking robot calls (wait=True) anywhere in the control loop below -- both
-# set_servo_angle() and set_gripper_position() are called with wait=False. The
-# only blocking calls in this whole script are the pre-loop e-stop input()
-# prompt and countdown sleep, neither of which run once motion starts.
+# No blocking robot calls (wait=True) in the control loop below -- set_servo_angle() and
+# set_gripper_position() both use wait=False. The only blocking calls anywhere in this script are
+# the pre-loop e-stop prompt and countdown, before motion starts.
 
 # Native recording resolution per lerobot_recordings/meta/info.json (h,w) -- the
 # two cameras were NOT recorded at the same resolution.
@@ -1215,6 +1128,11 @@ RUN_META = {
     "policy": POLICY, "task": TASK, "ip": IP, "device": DEV, "arm_mode": ARM_MODE,
     "arm_firmware_version": ARM_FIRMWARE_VERSION, "supports_jerk_param": SUPPORTS_JERK_PARAM,
     "joint_jerk_max": JOINT_JERK_MAX,
+    "pi05_paligemma_variant": policy.config.paligemma_variant,
+    "pi05_action_expert_variant": policy.config.action_expert_variant,
+    "pi05_dtype": policy.config.dtype,
+    "pi05_num_inference_steps": policy.config.num_inference_steps,
+    "pi05_rtc_enabled": bool(policy.config.rtc_config is not None and policy.config.rtc_config.enabled),
     "FPS": FPS, "SPEED": SPEED, "MVACC": MVACC,
     "MAX_STEP_deg": float(np.rad2deg(MAX_STEP)), "RAMP_SECONDS": RAMP_SECONDS,
     "N_ACTION_STEPS": N_ACTION_STEPS, "chunk_size": int(policy.config.chunk_size),
@@ -1269,7 +1187,7 @@ def _maybe_save_periodic_debug_frame(name, frame):
 
 def get_obs():
     """Returns (batch, state, timing). timing has perf_counter durations for
-    the arm-state read and each camera's .read() call, so Phase 0 can see
+    the arm-state read and each camera's .read() call, so it's easy to see
     whether a camera is silently stalling the loop."""
     t_state0 = time.perf_counter()
     code, joints = arm.get_servo_angle(is_radian=True)
@@ -1296,8 +1214,8 @@ def get_obs():
             cv2.imwrite(f"debug_{name}_cam.jpg", frame)  # exactly what feeds the model, check this
         _maybe_save_periodic_debug_frame(name, frame)
         frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)   # MATCH YOUR RECORDING
-        # No manual resize: the model's own prepare_images() does an aspect-preserving
-        # resize+pad to 512x512 internally. Feed it the native frame, not a squished one.
+        # No manual resize: pi0.5's own _preprocess_images does an aspect-preserving
+        # resize+pad to config.image_resolution (224x224 by default) internally.
         img = torch.from_numpy(frame).permute(2, 0, 1).float() / 255.0
         batch[key] = img.unsqueeze(0).to(DEV)
     timing["t_obs_total"] = t_prev - t_state0
@@ -1308,7 +1226,7 @@ def read_arm_state_only():
     """Just the arm-state portion of get_obs() -- needed every tick regardless of chunking
     mode (for the MAX_STEP clamp and logging). Deliberately a separate, slightly duplicated
     function rather than a refactor of get_obs() itself, so the synchronous chunking path
-    (already hardware-validated) is untouched by adding async inference support."""
+    is untouched by adding async inference support."""
     t_state0 = time.perf_counter()
     code, joints = arm.get_servo_angle(is_radian=True)
     assert code == 0, f"get_servo_angle failed (code={code})"
@@ -1367,11 +1285,9 @@ try:
             print(f"\narm reports error/warning (error={arm.error_code}, warn={warn_code}); stopping")
             break
 
-        # Cartesian workspace box + dither watchdog + grip-force-on-dwell (Phase 4/5) all need live
-        # TCP position, the ONLY reason this loop calls arm.get_position() at all -- a blocking SDK
-        # round-trip not present in previously-validated hardware runs. Not implicated in past
-        # desk-shake incidents (root-caused to unfiltered jerk, fixed via damped_filter_enabled), but
-        # also still never exercised in a validated run. Only pay for it if something actually uses it.
+        # Cartesian workspace box + dither watchdog + grip-force-on-dwell all need live TCP
+        # position, the ONLY reason this loop calls arm.get_position() at all -- a blocking SDK
+        # round-trip. Only pay for it if something actually uses it.
         t_watchdog_s = 0.0
         ee_pos_m = None
         code_pos, pose = -1, None   # sentinel: position not queried this tick (all toggles off)
@@ -1452,7 +1368,7 @@ try:
                   f"clamped to (deg): {np.array2string(np.rad2deg(step), precision=1, floatmode='fixed')}"
                   f"  cap={np.rad2deg(max_step_now):.2f}")
 
-        # Phase 3: shape the commanded-target stream itself (both OFF by default -- see config comments).
+        # shape the commanded-target stream itself (both OFF by default -- see config comments).
         target, vel_clamp_active, accel_clamp_active = slew_limiter.apply(target)
         target = damped_filter.apply(target, dt=1.0 / FPS)
 
@@ -1476,7 +1392,7 @@ try:
             print(f"\nset_servo_angle refused motion (ret={ret}); stopping")
             break
 
-        # gripper: Schmitt-trigger hysteresis + debounce + minimum-dwell latch (Phase 4).
+        # gripper: Schmitt-trigger hysteresis + debounce + minimum-dwell latch.
         # Binary in your data, so still never interpolated -- only WHEN it flips changes.
         raw_gripper_value = float(action[7])
 

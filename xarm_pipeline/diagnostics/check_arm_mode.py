@@ -1,12 +1,11 @@
 """
-Standalone mode-switch diagnostic -- no policy, no cameras, no episode.
-Isolates exactly what deploy.py's verify_arm_mode() checks, with more
-visibility into timing and return codes, so you can find out in seconds
-whether a given mode is genuinely supported/adopted by this controller,
-rather than going through the whole episode startup sequence to find out.
+Standalone mode-switch diagnostic: checks whether a given mode is genuinely
+supported/adopted by the controller, with more visibility into timing and
+return codes than deploy.py's verify_arm_mode(). No policy, cameras, or
+episode involved.
 
-    python check_arm_mode.py --mode 6
-    python check_arm_mode.py --mode 0    # sanity check the readback logic itself
+    python xarm_pipeline/diagnostics/check_arm_mode.py --mode 6
+    python xarm_pipeline/diagnostics/check_arm_mode.py --mode 0   # sanity check the readback logic
 """
 
 import argparse

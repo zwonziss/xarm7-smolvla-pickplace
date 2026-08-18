@@ -1,15 +1,16 @@
 """
 xArm7 + SmolVLA slow-deployment bridge.
 
+EXPERIMENTAL / UNFINISHED: not a working deployment path, kept for reference.
+
 Two modes:
-    python xarm_slow_deploy.py --preflight      # no robot motion, run this tonight
-    python xarm_slow_deploy.py --check-robot    # connects, sets safety caps, no motion
+    python xarm_pipeline/deploy/xarm_slow_deploy.py --preflight      # no robot motion
+    python xarm_pipeline/deploy/xarm_slow_deploy.py --check-robot    # connects, sets safety caps, no motion
 
-The SafeXArmBridge class is what you wire into your robot wrapper's send_action().
+SafeXArmBridge is meant to be wired into a robot wrapper's send_action().
 
-Action layout (confirmed from meta/stats.json):
-    a[0:7]  J1..J7 target angles, RADIANS, absolute
-    a[7]    gripper, xArm units 0 (closed) .. 850 (open), effectively binary
+Action layout: a[0:7] = J1..J7 target angles (radians, absolute);
+a[7] = gripper, xArm units 0 (closed) .. 850 (open), effectively binary.
 """
 
 import argparse
@@ -27,31 +28,25 @@ ROBOT_IP = "192.168.1.213"          # <-- yours
 FPS = 10.0                           # control loop rate (demos were 30) -> 3x slower
 SLOWDOWN = 30.0 / FPS
 
-# Joint speed. NOTE: xArm SDK interprets `speed` as rad/s when is_radian=True
-# and deg/s when is_radian=False. We command radians, so these are rad/s.
-#
-# Rather than a fixed cap, speed is computed per tick to exactly fill the
-# control interval: speed = max|delta| / dt. A fixed cap either lags on fast
-# moves (breaks state/action consistency) or finishes early and stutters.
-# SPEED_MAX is the safety ceiling, from measured p99 (50.9 deg/s at 30 fps)
-# divided by the slowdown factor, +30% headroom.
+# xArm SDK `speed` is rad/s when is_radian=True (deg/s otherwise); we command
+# radians. Speed is computed per tick as max|delta|/dt to exactly fill the
+# control interval, avoiding lag on fast moves or stutter on slow ones.
+# SPEED_MAX = measured p99 speed (50.9 deg/s @ 30 fps) / slowdown, +30% headroom.
 SPEED_MAX = 0.385                    # rad/s  (~22 deg/s)
 SPEED_MIN = 0.02                     # rad/s  floor, avoids speed=0 commands
 JOINT_MVACC = 2.0                    # rad/s^2
 
-# Per-tick delta clamp, radians per joint. Catches a bad chunk asking for a
-# huge jump. 4 deg is ~2.3x the p99 per-frame delta (1.7 deg) -- generous
-# enough not to fight normal motion, tight enough to stop a bad chunk.
-# Do NOT set this from percentile(d, 99.9): that percentile is contaminated
-# by cross-episode diffs unless you mask episode boundaries.
+# Per-tick delta clamp (rad/joint) to catch a bad chunk requesting a huge
+# jump. 4 deg is ~2.3x the p99 per-frame delta (1.7 deg). Don't derive this
+# from raw percentile(d, 99.9) -- cross-episode diffs contaminate it unless masked.
 MAX_DELTA = np.deg2rad(4.0)
 
 # Gripper thresholding. Actions are bimodal {0, 850}; hysteresis stops chatter.
 GRIP_OPEN, GRIP_CLOSED = 850, 0
 GRIP_HI, GRIP_LO = 550, 300          # >HI -> open, <LO -> close, else hold
 
-# Joint limits straight from your dataset, with a small margin. Anything the
-# policy asks for outside this was never seen in training.
+# Joint limits from the training dataset + margin; outputs outside this
+# range were never seen in training.
 DATA_MIN = np.array([-5.024, -0.932, -2.241, -0.052, -0.946, -0.656, -1.490])
 DATA_MAX = np.array([-1.247, 1.719, 1.366, 3.057, 1.802, 2.932, 0.473])
 MARGIN = np.deg2rad(5.0)
@@ -65,8 +60,8 @@ def sanitize_state(joints_rad, grip_pos):
     """Clamp raw robot reads into the range the policy's normalizer expects."""
     j = np.clip(np.asarray(joints_rad, dtype=np.float32),
                 DATA_MIN - MARGIN, DATA_MAX + MARGIN)
-    # SDK returns -1 on a failed gripper read; that value IS in your training
-    # data and normalizes to ~-8.5 sigma. Never forward it.
+    # SDK returns -1 on a failed gripper read, which normalizes to ~-8.5
+    # sigma -- never forward it.
     g = float(grip_pos)
     if not (0.0 <= g <= 850.0) or math.isnan(g):
         g = sanitize_state.last_grip
@@ -96,9 +91,8 @@ class SafeXArmBridge:
         a.clean_warn()
         a.motion_enable(enable=True)
 
-        # Mode 0 = position mode with controller-side interpolation. This is the
-        # correct mode for a 10 Hz command stream. Mode 1 (servoj) expects
-        # 100-250 Hz and will fault or stutter badly at 10 Hz.
+        # Mode 0 = position mode w/ controller-side interpolation, correct for
+        # a 10 Hz command stream. Mode 1 (servoj) needs 100-250 Hz or it faults/stutters.
         a.set_mode(0)
         a.set_state(0)
 
@@ -154,9 +148,8 @@ class SafeXArmBridge:
         delta = np.clip(target - cur, -MAX_DELTA, MAX_DELTA)
         target = cur + delta
 
-        # 3. joints -- radians, so `speed` is rad/s. Speed is sized to cover
-        #    this tick's largest joint delta in exactly one control interval:
-        #    fast moves don't lag, small moves don't sprint-and-wait.
+        # 3. joints -- speed (rad/s) sized to cover this tick's largest delta
+        #    in exactly one control interval.
         dt = 1.0 / FPS
         speed = float(np.clip(np.abs(delta).max() / dt, SPEED_MIN, SPEED_MAX))
         if not self.dry_run:
@@ -167,9 +160,8 @@ class SafeXArmBridge:
             if code != 0:
                 raise RuntimeError(f"set_servo_angle failed: {code}")
 
-        # 4. gripper -- NOT interpolated, NOT rate-limited. Threshold with
-        #    hysteresis. Interpolating this channel produces a half-grip that
-        #    never holds the ball.
+        # 4. gripper -- thresholded with hysteresis, not interpolated or
+        #    rate-limited (interpolating produces a half-grip that never holds).
         want = self.grip_state
         if raw_grip > GRIP_HI:
             want = GRIP_OPEN
@@ -198,7 +190,7 @@ class SafeXArmBridge:
 
 
 # ----------------------------------------------------------------------------
-# Preflight: run tonight, no robot needed
+# Preflight: dataset analysis only, no robot needed
 # ----------------------------------------------------------------------------
 
 def _episode_column(ds):
@@ -237,8 +229,8 @@ def preflight(repo_id="zwonzis/xarm7-pick-orange-ball"):
 
     ep = _episode_column(ds)
 
-    # --- velocity, WITH episode boundaries masked out. Without this mask the
-    #     55 inter-episode jumps show up as ~2700 deg/s and poison p99.9+.
+    # --- velocity, with episode boundaries masked out (unmasked, the 55
+    #     inter-episode jumps show up as ~2700 deg/s and poison p99.9+).
     d_all = np.abs(np.diff(acts[:, :7], axis=0))
     same_ep = ep[1:] == ep[:-1]
     d = d_all[same_ep]
@@ -263,10 +255,8 @@ def preflight(repo_id="zwonzis/xarm7-pick-orange-ball"):
     print(f"  -> MAX_DELTA suggestion: "
           f"{np.rad2deg(np.percentile(d, 99)) * 2.3:.1f} deg")
 
-    # --- how much of the data is actually motion? p50 == 0 means the recording
-    #     loop was capturing repeated values (stale SDK reads) or you paused a
-    #     lot. Either way it lowers your effective demo bandwidth, which makes
-    #     a low rollout fps LESS of a distribution shift.
+    # --- fraction of frames that are duplicate reads (stale SDK reads or
+    #     pauses); lowers effective demo bandwidth.
     dup = (d_all[same_ep].max(axis=1) == 0).mean()
     print(f"\n  frames identical to previous: {dup:.1%}")
     print(f"  -> effective motion bandwidth ~{ds.fps * (1 - dup):.1f} Hz "

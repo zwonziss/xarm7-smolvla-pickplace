@@ -1,41 +1,29 @@
 #!/usr/bin/env python3
 """
-record_kinesthetic.py
 Kinesthetic (hand-guided) teleop recording for the xArm7: puts the arm into
-gravity-compensated freedrive (mode 2) so you can physically move it by hand,
-while a keyboard toggle commands the gripper open/closed in real time. Frames +
-state + gripper command are logged into the SAME LeRobot v3.0 dataset used by
-record_xarm_lerobot.py (appends if it already exists).
+gravity-compensated freedrive (mode 2) for hand-guiding, with a keyboard
+toggle for the gripper, and logs frames + state into the same LeRobot v3.0
+dataset used by record_xarm_lerobot.py (appends if it already exists).
 
->>> BEFORE YOU RUN THIS <<<
-1. Set the correct TCP payload (gripper mass/inertia) in UFACTORY Studio first.
-   Skipping this makes gravity compensation wrong -> the arm drifts/sags.
-2. A genuinely faulty joint (motor/encoder fault, not just motion commands) can
-   make motion_enable / set_mode(2) itself error out, even though pure state
-   READING (previous script) never touched motion. Enable freedrive cautiously
-   the first time and watch the terminal/E-stop for arm errors.
-3. Keep a hand near the E-stop for the first attempt on any joint you're unsure
-   about.
+Legacy: superseded by the teach/replay split (teach_trajectory.py +
+replay_record.py); kept for reference, still functional.
+
+Before running: set the correct TCP payload in UFACTORY Studio, or gravity
+compensation will be wrong and the arm will drift/sag. Keep a hand near the
+E-stop the first time you freedrive a joint you're unsure about.
 
 Controls (focus the terminal window)
 -------------------------------------
-  r        start a new episode (recording begins)
+  r        start a new episode
   e        end/save the current episode
-  g        toggle gripper open <-> closed (real commanded action, logged)
-  t        set the task/instruction string for the NEXT episode
+  g        toggle gripper open/closed
+  t        set the task string for the next episode
   q        quit: disable freedrive, finalize dataset, exit
 
 Usage
 -----
-  python record_kinesthetic.py --arm-ip 192.168.1.223 --side-name c922
-  python record_kinesthetic.py --arm-ip 192.168.1.223 --side-name c922 \
-      --gripper-open 850 --gripper-close 0 --root lerobot_recordings
-
-Notes
------
-* Point --root at the same folder as record_xarm_lerobot.py to keep growing one dataset.
-* Gripper action is the real commanded target (you're driving it live). Arm-joint
-  action uses action[t] = state[t+1], the standard convention for kinesthetic demos.
+  python xarm_pipeline/record/record_kinesthetic.py --arm-ip 192.168.1.223 --side-name c922
+  python xarm_pipeline/record/record_kinesthetic.py --arm-ip 192.168.1.223 --side-name c922 --gripper-open 850 --gripper-close 0 --root lerobot_recordings
 """
 import argparse
 import os
@@ -45,7 +33,7 @@ import time
 
 import numpy as np
 
-# Reuse camera/arm plumbing from the other recorder -- run this from the same folder.
+# Reuse camera plumbing from record_xarm_lerobot.py
 from record_xarm_lerobot import RealSenseSource, OpenCVSource, SyntheticSource  # noqa: F401
 
 LeRobotDataset = None
@@ -147,7 +135,7 @@ class FreedriveArm:
             self.arm.set_gripper_enable(True)
             self.arm.set_gripper_mode(0)
             self.arm.set_gripper_speed(gripper_speed)
-            self.set_gripper(open_=True)  # start open
+            self.set_gripper(open_=True)
         except Exception as e:
             print(f"  [warn] gripper init failed ({e}); continuing without gripper control.")
 

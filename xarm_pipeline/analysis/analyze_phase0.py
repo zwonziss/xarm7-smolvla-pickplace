@@ -1,18 +1,14 @@
 """
-Phase 0 analysis: turn one or more phase0_logs/episode_*.parquet (or .csv)
-logs from deploy.py into the numbers you need before tuning anything --
-actual policy rate, actual command rate, chunk-boundary discontinuity size,
-commanded-stream velocity/accel/jerk, and gripper oscillation around its
-threshold.
+Summarizes per-tick deployment logs (phase0_logs/episode_*.parquet or .csv,
+written by deploy.py) for tuning rate limits and chunking strategy: policy
+and command rates, chunk-boundary discontinuity size, commanded-stream
+velocity/accel/jerk, and gripper oscillation around its threshold.
 
-    python analyze_phase0.py phase0_logs/episode_1234567890.parquet
-    python analyze_phase0.py phase0_logs                # every log in the dir
-    python analyze_phase0.py phase0_logs/*.parquet       # several episodes
+    python xarm_pipeline/analysis/analyze_phase0.py phase0_logs/episode_1234567890.parquet
+    python xarm_pipeline/analysis/analyze_phase0.py phase0_logs            # every log in the dir
+    python xarm_pipeline/analysis/analyze_phase0.py phase0_logs/*.parquet  # several episodes
 
-Each episode is reported separately -- don't average across episodes, an
-episode near a joint limit or with a dropped camera frame looks nothing
-like a clean one, and blending them hides exactly the outliers you need to
-see.
+Each episode is reported separately; averaging across episodes hides outliers.
 """
 
 import argparse
@@ -40,8 +36,7 @@ def joint_cols(df: pd.DataFrame, suffix: str) -> list[str]:
 
 def nth_derivative(values: np.ndarray, times: np.ndarray, order: int) -> np.ndarray:
     """`order`-th derivative of values (n, d) wrt actual (non-uniform) wall
-    timestamps, via repeated np.gradient. Not 1/fps -- the real measured dt,
-    since the whole point of Phase 0 is that the loop period isn't constant."""
+    timestamps, via repeated np.gradient. Uses measured dt, not nominal 1/fps."""
     d = values
     for _ in range(order):
         d = np.gradient(d, times, axis=0)
@@ -265,8 +260,7 @@ def analyze(df: pd.DataFrame, meta: dict, label: str):
     print("\n-- gripper --")
     if "raw_gripper_value" in df.columns and len(df) > 1:
         g = df["raw_gripper_value"].to_numpy()
-        # naive-midpoint baseline (what the old single-threshold code would have commanded),
-        # purely for comparison against whatever actually got committed this run
+        # naive single-threshold baseline, for comparison against what was actually committed
         close_th = meta.get("grip_close_threshold")
         open_th = meta.get("grip_open_threshold")
         midpoint = (close_th + open_th) / 2 if (close_th is not None and open_th is not None) else 425

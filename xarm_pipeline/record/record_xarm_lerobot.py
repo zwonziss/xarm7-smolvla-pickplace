@@ -1,42 +1,22 @@
 #!/usr/bin/env python3
 """
-record_xarm_lerobot.py
-Record synchronized (wrist RealSense frame, side C922 frame, xArm7 state) tuples
-straight into a native LeRobot v3.0 dataset — no post-hoc conversion.
+Records synchronized wrist RealSense + side Logitech C922 frames and xArm7
+joint state directly into a native LeRobot v3.0 dataset.
 
-Cameras
--------
-  observation.images.wrist : Intel RealSense D435if, arm-mounted (moving view)
-  observation.images.side  : Logitech C922 Pro, static third-person view
+The arm is read-only (get_servo_angle); motion/teach mode are never enabled,
+so a dead joint is harmless.
 
-The arm is only ever READ (get_servo_angle). Motion and teach mode are never
-enabled, so a non-functional joint is harmless — it just logs its reported value.
-
-Modes
+Usage
 -----
-  --dry-run        No hardware. Synthesizes both camera streams + a smooth 7-DoF
-                   trajectory and exercises the full LeRobot write path.
-  --arm-ip <ip>    Read xArm7 joint state live.
-  cameras are on unless --no-wrist / --no-side.
-
-Examples
---------
-  # Validate everything today, zero hardware:
-  python record_xarm_lerobot.py --dry-run --episodes 2 --steps 60
-
-  # Both cameras, no arm yet (10s):
-  python record_xarm_lerobot.py --no-arm --duration 10
-
-  # Full live capture once arm + USB-3 cable are ready:
-  python record_xarm_lerobot.py --arm-ip 192.168.1.223 --task "pick up the cube"
+  python xarm_pipeline/record/record_xarm_lerobot.py --dry-run --episodes 2 --steps 60
+  python xarm_pipeline/record/record_xarm_lerobot.py --no-arm --duration 10
+  python xarm_pipeline/record/record_xarm_lerobot.py --arm-ip 192.168.1.223 --task "pick up the cube"
 
 Notes
 -----
-* C922 is forced to MJPG or it drops to ~5 fps at speed. It was index 3 on the
-  Windows machine; override with --side-index, or pin it by name with
-  --side-name "c922" (Windows/pygrabber).
-* action[t] = state[t+1] (one-step lookahead) — the proxy action when only
-  observing state. Edit build_action() when you add real teleop commands.
+* C922 must be forced to MJPG or it drops to ~5fps; select it with
+  --side-index or --side-name (name lookup on Windows can be flaky).
+* action[t] = state[t+1] (one-step lookahead proxy action).
 """
 import argparse
 import platform
@@ -45,7 +25,7 @@ import time
 
 import numpy as np
 
-# --- LeRobot import (robust across a few versions) ---
+# LeRobot import shim (works across a few versions)
 LeRobotDataset = None
 for _imp in (
     "from lerobot.datasets import LeRobotDataset",
