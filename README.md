@@ -31,7 +31,12 @@ the 3D-printed stand for a static third-person view of the whole workspace (arm,
 bowl all in frame). Both streams are synchronized with arm joint state/action at 30 fps
 into a single LeRobot dataset.
 
-<!-- TODO: rigged CAD model screenshot — save it to docs/images/rigged_cad.png -->
+A fully rigged CAD model of the arm (see below) lives in the [OnShape document](https://cad.onshape.com/documents/08ddaa4503ade79ff56d761a/w/599179c41f8c3597267183df/e/d36d8a123203ec2ba4d51210)
+linked above.
+
+<!-- TODO: drop the rigged-CAD screenshot at docs/images/rigged_cad.png, then uncomment:
+![Rigged xArm7 CAD model](docs/images/rigged_cad.png)
+-->
 
 ## Repo layout
 
@@ -73,6 +78,33 @@ recolor_experiment/   side project: does the policy survive a recolored object?
 a new trajectory or checkpoint. `deploy.py`'s safety nets (workspace box, joint clamping,
 collision sensitivity) are tuned for this arm's setup — check them before trusting them on
 different hardware.
+
+## Trajectory & motion smoothing
+
+Raw per-tick policy output is jittery — `deploy.py` reshapes it into a safe, smooth motion
+before it ever reaches the arm controller:
+
+- **Startup ramp** — the first `ramp_seconds` (5s default) scale the max step size from
+  25% to 100%, so a bad first prediction can't produce a violent motion.
+- **Per-tick step clamp** — every commanded joint delta is capped at `max_step_deg`,
+  independent of anything else below.
+- **Slew-rate limiter** (optional) — two-stage clamp on the commanded target stream:
+  bounds velocity relative to the last target, then bounds how fast that velocity itself
+  can change (acceleration), both as fractions of the arm's own reported joint limits.
+- **Critically-damped reference filter** — a second-order (ζ=1.0) filter smooths the
+  target stream with the fastest possible settling and no overshoot, at the cost of a
+  small amount of added latency (~310ms at the default 2Hz cutoff).
+- **Action chunking + temporal ensembling** — three selectable strategies
+  (`open_loop_full_chunk`, `execute_k_replan`, `temporal_ensemble`) for consuming the
+  policy's predicted action chunks; `temporal_ensemble` blends overlapping chunk
+  predictions with exponentially-decaying weights (ACT-style, [arXiv:2304.13705](https://arxiv.org/abs/2304.13705))
+  instead of switching chunks abruptly.
+- **Async inference** (default on) — policy calls run on a background thread so the
+  ~450-580ms inference cost overlaps with continued motion instead of freezing the arm
+  between replans.
+- **Gripper debounce + dither watchdog** — the gripper channel is debounced against
+  noise, and a watchdog forces the gripper closed if the end effector stalls in place for
+  too long near a grasp (catches the policy "getting stuck" mid-close).
 
 ## Training
 
